@@ -59,6 +59,13 @@ export const MASTER_DATA_ENTITIES = [
   { key: 'depreciation', name: 'Depreciation Policies', actions: ['View', 'Create', 'Edit', 'Delete', 'Duplicate', 'Activate/Deactivate', 'Export'] }
 ];
 
+const buildFullRolePermissions = () => {
+  const allPerms = {};
+  MODULE_STRUCTURE.forEach(m => { allPerms[m.key] = [...m.actions]; });
+  MASTER_DATA_ENTITIES.forEach(e => { allPerms[`master_data_${e.key}`] = [...e.actions]; });
+  return allPerms;
+};
+
 export const MODULE_STRUCTURE = [
   {
     key: 'dashboard',
@@ -520,6 +527,7 @@ export function RolesPermissions() {
       setEditingRole(null);
     } else {
       let createdRole = null;
+      const initialFullPermissions = buildFullRolePermissions();
       try {
         const targetCompId = user?.companyId || null;
         const res = await api.post('/admin/roles', {
@@ -528,14 +536,26 @@ export function RolesPermissions() {
           companyId: targetCompId,
           description: roleForm.description,
           status: roleForm.status,
-          active: roleForm.status === 'Active'
+          active: roleForm.status === 'Active',
+          permissions: initialFullPermissions
         });
         if (res && res.error) {
           setRoleFormError(res.error);
           return;
         }
         if (res && res.role) {
-          createdRole = res.role;
+          createdRole = {
+            ...res.role,
+            permissions: (res.role.permissions && typeof res.role.permissions === 'object' && Object.keys(res.role.permissions).length > 0)
+              ? res.role.permissions
+              : initialFullPermissions
+          };
+          try {
+            const savedPermsMap = JSON.parse(localStorage.getItem(savedPermsStorageKey) || '{}');
+            savedPermsMap[createdRole.id] = createdRole.permissions;
+            if (createdRole.code) savedPermsMap[createdRole.code] = createdRole.permissions;
+            localStorage.setItem(savedPermsStorageKey, JSON.stringify(savedPermsMap));
+          } catch (_) {}
         }
       } catch (err) {
         console.error(err);
@@ -1562,10 +1582,7 @@ export function RolesPermissions() {
                     if (isAllGlobalSelected) {
                       setRolePermissions({});
                     } else {
-                      const allPerms = {};
-                      MODULE_STRUCTURE.forEach(m => { allPerms[m.key] = [...m.actions]; });
-                      MASTER_DATA_ENTITIES.forEach(e => { allPerms[`master_data_${e.key}`] = [...e.actions]; });
-                      setRolePermissions(allPerms);
+                      setRolePermissions(buildFullRolePermissions());
                     }
                   }}
                   className={clsx(

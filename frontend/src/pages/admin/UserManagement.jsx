@@ -994,38 +994,10 @@ export function UserManagement() {
       (perms['*'] && Array.isArray(perms['*']) && perms['*'].includes('*'))
     );
 
-    // If perms is empty and not superadmin, construct default matrix matching RolesPermissions defaults
-    const effectivePerms = { ...perms };
-    if (Object.keys(effectivePerms).length === 0 && !isSuperAdmin) {
-      const isAuditor = roleName.toLowerCase().includes('audit');
-      const isTech = roleName.toLowerCase().includes('tech');
-      const isAssetMgr = roleName.toLowerCase().includes('asset');
-
-      MODULE_STRUCTURE.forEach((mod) => {
-        if (isAuditor) {
-          effectivePerms[mod.key] = mod.actions.filter(a => ['View', 'Export'].includes(a));
-        } else if (isTech) {
-          if (['maintenance', 'tracking', 'assets'].includes(mod.key)) {
-            effectivePerms[mod.key] = mod.actions.filter(a => ['View', 'Create', 'Edit'].includes(a));
-          } else {
-            effectivePerms[mod.key] = mod.actions.filter(a => ['View'].includes(a));
-          }
-        } else if (isAssetMgr) {
-          effectivePerms[mod.key] = [...mod.actions];
-        } else {
-          effectivePerms[mod.key] = mod.actions.filter(a => ['View'].includes(a));
-        }
-      });
-
-      MASTER_DATA_ENTITIES.forEach((e) => {
-        if (isAuditor) {
-          effectivePerms[`master_data_${e.key}`] = e.actions.filter(a => ['View', 'Export'].includes(a));
-        } else if (isAssetMgr) {
-          effectivePerms[`master_data_${e.key}`] = [...e.actions];
-        } else {
-          effectivePerms[`master_data_${e.key}`] = e.actions.filter(a => ['View'].includes(a));
-        }
-      });
+    // Keep exact configured permissions (empty {} means 0 permissions granted)
+    const effectivePerms = (perms && typeof perms === 'object') ? { ...perms } : {};
+    if (!Array.isArray(effectivePerms)) {
+      delete effectivePerms.dataRights;
     }
 
     return {

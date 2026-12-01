@@ -372,7 +372,7 @@ export function Sidebar({ collapsed, setCollapsed }) {
 
     // Master data module visibility check
     if (item.id === 'master-data') {
-      if (perms && typeof perms === 'object' && !Array.isArray(perms) && Object.keys(perms).length > 0) {
+      if (perms && typeof perms === 'object' && !Array.isArray(perms)) {
         // If parent master-data module is defined with actions OR any master_data_* key has View or any action
         const modActions = perms['master-data'] || perms['master_data'];
         if (Array.isArray(modActions) && modActions.length > 0) return true;
@@ -381,24 +381,15 @@ export function Sidebar({ collapsed, setCollapsed }) {
         return false;
       }
       if (userRoleCode === 'ASSET_ADMIN') return true;
-      if (user?.dataRights && !user.dataRights.allAccess && Array.isArray(user.dataRights.moduleScopes?.['master-data'])) {
-        return user.dataRights.moduleScopes['master-data'].length > 0;
-      }
       return false;
     }
 
-    // Check dynamic permissions matrix object if configured by Administrator
-    if (perms && typeof perms === 'object' && !Array.isArray(perms) && Object.keys(perms).length > 0) {
+    // Check dynamic permissions matrix object if configured by Administrator (empty {} means 0 permissions granted)
+    if (perms && typeof perms === 'object' && !Array.isArray(perms)) {
       const modActions = perms[item.id] || (item.id === 'stocktakes' ? perms['audit'] : null);
       if (Array.isArray(modActions) && modActions.length > 0) return true;
       if (typeof modActions === 'boolean' && modActions) return true;
-      // If Administrator defined permissions and this module has 0 actions or is omitted, HIDE IT!
       return false;
-    }
-
-    // If custom role has Data Rights moduleScopes explicitly granted even before role matrix cache syncs, allow those granted modules
-    if (user?.dataRights && !user.dataRights.allAccess && Array.isArray(user.dataRights.moduleScopes?.[item.id])) {
-      return user.dataRights.moduleScopes[item.id].length > 0;
     }
 
     // Default fallback for unconfigured legacy roles

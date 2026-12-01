@@ -685,26 +685,27 @@ export function DataRightsManagement() {
     } else if (perms && typeof perms === 'object') {
       const cleaned = { ...perms };
       delete cleaned.dataRights;
-      if (Object.keys(cleaned).length > 0) {
-        matrixPerms = cleaned;
-      }
+      matrixPerms = cleaned;
     }
 
-    const hasConfiguredPerms = Boolean(matrixPerms && Object.keys(matrixPerms).length > 0);
-    const hasGranularMaster = Boolean(matrixPerms && Object.keys(matrixPerms).some(k => k.startsWith('master_data_')));
+    const hasConfiguredPerms = Boolean(
+      matrixPerms !== null || (selectedUserRole && !selectedUserRole.isSystem)
+    );
+    const activeMatrix = matrixPerms || {};
+    const hasGranularMaster = Boolean(Object.keys(activeMatrix).some(k => k.startsWith('master_data_')));
 
     const isModuleAllowedByRole = (mod) => {
       if (mod.id === 'dashboard') return false;
       if (isWildcard) return true;
       if (hasConfiguredPerms) {
         if (mod.id === 'master-data') {
-          const parentActs = matrixPerms['master-data'] || matrixPerms.master_data;
+          const parentActs = activeMatrix['master-data'] || activeMatrix.master_data;
           if (Array.isArray(parentActs) && parentActs.length > 0) return true;
-          return Object.keys(matrixPerms).some(k => k.startsWith('master_data_') && Array.isArray(matrixPerms[k]) && matrixPerms[k].length > 0);
+          return Object.keys(activeMatrix).some(k => k.startsWith('master_data_') && Array.isArray(activeMatrix[k]) && activeMatrix[k].length > 0);
         }
-        const acts = matrixPerms[mod.id] ||
-          (mod.id === 'stocktakes' ? matrixPerms.audit : null) ||
-          (mod.id === 'ai-assistant' ? (matrixPerms['ai-assistant'] || matrixPerms.reports) : null);
+        const acts = activeMatrix[mod.id] ||
+          (mod.id === 'stocktakes' ? activeMatrix.audit : null) ||
+          (mod.id === 'ai-assistant' ? (activeMatrix['ai-assistant'] || activeMatrix.reports) : null);
         if (Array.isArray(acts)) return acts.length > 0;
         return Boolean(acts);
       }
@@ -717,29 +718,29 @@ export function DataRightsManagement() {
       if (!isModuleAllowedByRole({ id: 'master-data', roles: ['SYS_ADMIN', 'ASSET_ADMIN'] })) return false;
       if (hasConfiguredPerms && hasGranularMaster) {
         if (catalogKey === 'org') {
-          return (matrixPerms.master_data_departments?.length > 0) || (matrixPerms['master_data_cost-centers']?.length > 0);
+          return (activeMatrix.master_data_departments?.length > 0) || (activeMatrix['master_data_cost-centers']?.length > 0);
         }
         if (catalogKey === 'locations') {
-          return matrixPerms.master_data_locations?.length > 0;
+          return activeMatrix.master_data_locations?.length > 0;
         }
         if (catalogKey === 'location-levels') {
-          return matrixPerms['master_data_location-levels']?.length > 0;
+          return activeMatrix['master_data_location-levels']?.length > 0;
         }
         if (catalogKey === 'taxonomy') {
           return (
-            matrixPerms['master_data_asset-groups']?.length > 0 ||
-            matrixPerms['master_data_sub-groups']?.length > 0 ||
-            matrixPerms.master_data_categories?.length > 0 ||
-            matrixPerms.master_data_subcategories?.length > 0
+            activeMatrix['master_data_asset-groups']?.length > 0 ||
+            activeMatrix['master_data_sub-groups']?.length > 0 ||
+            activeMatrix.master_data_categories?.length > 0 ||
+            activeMatrix.master_data_subcategories?.length > 0
           );
         }
         if (catalogKey === 'manufacturers') {
-          return (matrixPerms.master_data_manufacturers?.length > 0) || (matrixPerms.master_data_brands?.length > 0);
+          return (activeMatrix.master_data_manufacturers?.length > 0) || (activeMatrix.master_data_brands?.length > 0);
         }
-        return Array.isArray(matrixPerms[`master_data_${catalogKey}`]) && matrixPerms[`master_data_${catalogKey}`].length > 0;
+        return Array.isArray(activeMatrix[`master_data_${catalogKey}`]) && activeMatrix[`master_data_${catalogKey}`].length > 0;
       }
       if (hasConfiguredPerms) {
-        const parentActs = matrixPerms['master-data'] || matrixPerms.master_data;
+        const parentActs = activeMatrix['master-data'] || activeMatrix.master_data;
         return Array.isArray(parentActs) && parentActs.length > 0;
       }
       return roleCode === 'ASSET_ADMIN';
@@ -752,9 +753,9 @@ export function DataRightsManagement() {
         return roleCode === 'SYS_ADMIN';
       }
       if (hasConfiguredPerms) {
-        const acts = matrixPerms[modId] ||
-          (modId === 'stocktakes' ? matrixPerms.audit : null) ||
-          (modId === 'ai-assistant' ? (matrixPerms['ai-assistant'] || matrixPerms.reports) : []);
+        const acts = activeMatrix[modId] ||
+          (modId === 'stocktakes' ? activeMatrix.audit : null) ||
+          (modId === 'ai-assistant' ? (activeMatrix['ai-assistant'] || activeMatrix.reports) : []);
         if (Array.isArray(acts)) {
           const lowerActs = acts.map(a => String(a).toLowerCase());
           if (lowerActs.length === 0) return false;
