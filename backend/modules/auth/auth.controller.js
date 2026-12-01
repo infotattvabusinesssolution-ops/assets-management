@@ -7,6 +7,7 @@ import { config } from '../../config/index.js';
 import { getPolicyForCompany, validatePasswordAgainstPolicy, generateCompliantPassword } from '../admin/passwordPolicy.service.js';
 import { validateCanAddUser } from '../admin/license.service.js';
 import { sendPasswordResetEmail, sendNewUserWelcomeEmail } from '../../config/mailer.js';
+import { getEffectiveDataRightsForUser } from '../admin/dataRights.service.js';
 
 // In-memory token store for password recovery requests
 export const passwordResetTokens = new Map();
@@ -295,6 +296,8 @@ export async function login(req, res, next) {
             });
           } catch (ignore) {}
 
+          const loginRights = await getEffectiveDataRightsForUser(user).catch(() => ({ allAccess: true }));
+
           const token = jwt.sign(
             {
               id: user.id,
@@ -316,9 +319,11 @@ export async function login(req, res, next) {
               fullName: user.fullName,
               email: user.email,
               role: formatUserRole(user.role),
+              companyId: user.companyId || (user.company ? user.company.id : null),
               company: user.company,
               site: null,
               department: user.department,
+              dataRights: loginRights,
               forcePasswordChange: Boolean(user.forcePasswordChange)
             }
           });
@@ -369,6 +374,8 @@ export async function login(req, res, next) {
 
     user.lastLogin = new Date();
 
+    const loginRights = await getEffectiveDataRightsForUser(user).catch(() => ({ allAccess: true }));
+
     const token = jwt.sign(
       {
         id: user.id,
@@ -393,6 +400,7 @@ export async function login(req, res, next) {
         company: user.company,
         site: null,
         department: user.department,
+        dataRights: loginRights,
         forcePasswordChange: Boolean(user.forcePasswordChange)
       }
     });
@@ -413,6 +421,7 @@ export async function getProfile(req, res, next) {
             fullName: true,
             email: true,
             active: true,
+            companyId: true,
             role: true,
             company: true,
             department: true,
@@ -423,11 +432,14 @@ export async function getProfile(req, res, next) {
           if (user.section && !user.costCenter) {
             user.costCenter = user.section;
           }
+          const rights = await getEffectiveDataRightsForUser(user).catch(() => ({ allAccess: true }));
           return res.json({
             success: true,
             user: {
               ...user,
-              role: formatUserRole(user.role)
+              companyId: user.companyId || user.company?.id || null,
+              role: formatUserRole(user.role),
+              dataRights: rights
             }
           });
         }
@@ -440,11 +452,14 @@ export async function getProfile(req, res, next) {
       u => u.id === req.user.id || u.username.toLowerCase() === (req.user.username || '').toLowerCase()
     ) || req.user;
 
+    const fallbackRights = await getEffectiveDataRightsForUser(fallbackUser || req.user).catch(() => ({ allAccess: true }));
+
     res.json({
       success: true,
       user: {
         ...fallbackUser,
-        role: formatUserRole(fallbackUser.role)
+        role: formatUserRole(fallbackUser.role),
+        dataRights: fallbackRights
       }
     });
   } catch (err) {

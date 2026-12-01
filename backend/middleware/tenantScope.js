@@ -37,9 +37,11 @@ export function enforceTenantScope(req, res, next) {
   req.tenantCompanyId = companyId;
   req.tenantFilter = { companyId };
 
-  // Also fix the old dataScopeFilter if it was set by the legacy middleware
-  if (req.dataScopeFilter) {
-    req.dataScopeFilter.companyId = companyId;
+  // Preserve existing dataScopeFilter if configured with department/section, otherwise attach companyId
+  if (req.dataScopeFilter && Object.keys(req.dataScopeFilter).length > 0) {
+    if (!req.dataScopeFilter.companyId && !req.dataScopeFilter.AND && !req.dataScopeFilter.OR) {
+      req.dataScopeFilter.companyId = companyId;
+    }
   } else {
     req.dataScopeFilter = { companyId };
   }

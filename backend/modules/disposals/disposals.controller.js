@@ -94,9 +94,10 @@ export async function getDisposalCandidates(req, res, next) {
     const { search, categoryId, siteId, limit = 200 } = req.query;
 
     const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
+    const scopeFilter = req.dataScopeFilter || (tenantCompanyId ? { companyId: tenantCompanyId } : {});
     const where = {
       active: true,
-      ...(tenantCompanyId ? { companyId: tenantCompanyId } : {}),
+      ...scopeFilter,
       lifecycleStatus: { notIn: ['DISPOSED', 'RETIRED', 'PENDING_DISPOSAL', 'DISPOSAL', 'Disposed', 'Retired', 'SCRAPPED', 'SOLD', 'DONATED', 'WRITTEN_OFF'] }
     };
 
@@ -190,11 +191,14 @@ export async function getDisposalCandidates(req, res, next) {
 // Fetch pending disposal review queue
 export async function getPendingDisposals(req, res, next) {
   try {
+    const scopeFilter = (req.dataScopeFilter && Object.keys(req.dataScopeFilter).length > 0)
+      ? req.dataScopeFilter
+      : (req.tenantCompanyId || req.user?.companyId ? { companyId: req.tenantCompanyId || req.user?.companyId } : {});
     if (isDbConnected()) {
       try {
         const assets = await prisma.asset.findMany({
           where: {
-            ...(req.tenantCompanyId || req.user?.companyId ? { companyId: req.tenantCompanyId || req.user?.companyId } : {}),
+            ...scopeFilter,
             lifecycleStatus: { in: ['PENDING_DISPOSAL', 'DISPOSAL', 'Pending Disposal'] }
           },
           include: {
@@ -230,10 +234,14 @@ export async function getPendingDisposals(req, res, next) {
 // Fetch historical disposal transaction records
 export async function getDisposedAssets(req, res, next) {
   try {
+    const scopeFilter = (req.dataScopeFilter && Object.keys(req.dataScopeFilter).length > 0)
+      ? req.dataScopeFilter
+      : (req.tenantCompanyId || req.user?.companyId ? { companyId: req.tenantCompanyId || req.user?.companyId } : {});
     if (isDbConnected()) {
       try {
         const assets = await prisma.asset.findMany({
           where: {
+            ...scopeFilter,
             OR: [
               { lifecycleStatus: { in: ['RETIRED', 'DISPOSED'] } },
               { active: false }
@@ -334,10 +342,12 @@ export async function getDisposalSummary(req, res, next) {
 
     if (isDbConnected()) {
       try {
-        const assetWhere = tenantCompanyId ? { companyId: tenantCompanyId } : {};
+        const assetWhere = (req.dataScopeFilter && Object.keys(req.dataScopeFilter).length > 0)
+          ? req.dataScopeFilter
+          : (tenantCompanyId ? { companyId: tenantCompanyId } : {});
         const txWhere = {
           transactionType: { in: ['DISPOSAL', 'DISPOSE'] },
-          ...(tenantCompanyId ? { asset: { companyId: tenantCompanyId } } : {})
+          ...(Object.keys(assetWhere).length > 0 ? { asset: assetWhere } : {})
         };
         const [allAssets, disposeTxs, bookValues] = await Promise.all([
           prisma.asset.findMany({ where: assetWhere, select: { id: true, lifecycleStatus: true, active: true, acquisitionValue: true } }),

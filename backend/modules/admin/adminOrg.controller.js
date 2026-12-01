@@ -261,7 +261,13 @@ export async function getAdminUsers(req, res) {
       if (matchedComp) requestedCompanyId = matchedComp.id;
     }
 
-    const tenantCompanyId = requestedCompanyId || req.tenantCompanyId || req.user?.companyId || null;
+    // MULTI-TENANT ENFORCEMENT:
+    // If the authenticated user belongs to a specific company, they are locked to that company.
+    // Company administrators can NEVER view users, administrators, or records from other companies.
+    const userCompanyId = req.tenantCompanyId || req.user?.companyId || (req.user?.company && req.user.company.id) || null;
+    const isSuperAdminPlatform = req.user?.role?.code === 'SUPER_ADMIN' || req.user?.role?.code === 'PLATFORM_SUPER_ADMIN';
+
+    const tenantCompanyId = (!isSuperAdminPlatform && userCompanyId) ? userCompanyId : (requestedCompanyId || userCompanyId);
     const userWhere = tenantCompanyId ? { companyId: tenantCompanyId } : {};
 
     let dbUsers = [];
@@ -307,11 +313,23 @@ export async function getAdminUsers(req, res) {
     }));
 
     const existingIds = new Set(filtered.map(u => u.id));
+    const userCompanyName = req.user?.company?.name || (typeof req.user?.company === 'string' ? req.user?.company : null);
     const memoryOnly = memoryUsers.filter(mu =>
       !existingIds.has(mu.id) &&
-      (!tenantCompanyId || mu.companyId === tenantCompanyId || (req.user?.company?.name && mu.company === req.user.company.name))
+      (tenantCompanyId
+        ? (mu.companyId === tenantCompanyId || (userCompanyName && mu.company === userCompanyName))
+        : isSuperAdminPlatform)
     );
     filtered = [...memoryOnly, ...filtered];
+
+    // Multi-tenant barrier: Non-platform users only ever see users belonging to their own company
+    if (!isSuperAdminPlatform && (tenantCompanyId || userCompanyName)) {
+      filtered = filtered.filter(u => {
+        if (tenantCompanyId && u.companyId && u.companyId !== tenantCompanyId) return false;
+        if (userCompanyName && u.company && u.company.toLowerCase() !== userCompanyName.toLowerCase()) return false;
+        return true;
+      });
+    }
 
     // Status filter
     if (status && status !== 'All' && status !== 'ALL') {

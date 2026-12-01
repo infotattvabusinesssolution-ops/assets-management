@@ -5,7 +5,10 @@ import * as movementHistory from './movementHistory.service.js';
 export async function getCustodyAssignments(req, res, next) {
   try {
     const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
-    const where = tenantCompanyId ? { asset: { companyId: tenantCompanyId } } : {};
+    const assetScope = (req.dataScopeFilter && Object.keys(req.dataScopeFilter).length > 0)
+      ? req.dataScopeFilter
+      : (tenantCompanyId ? { companyId: tenantCompanyId } : {});
+    const where = Object.keys(assetScope).length > 0 ? { asset: assetScope } : {};
     const assignments = await prisma.custodyAssignment.findMany({
       where,
       include: {
@@ -33,16 +36,20 @@ export async function getCustodyAssignments(req, res, next) {
 export async function getCustodyStats(req, res, next) {
   try {
     const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
-    const assetFilter = tenantCompanyId ? { asset: { companyId: tenantCompanyId } } : {};
+    const assetScope = (req.dataScopeFilter && Object.keys(req.dataScopeFilter).length > 0)
+      ? req.dataScopeFilter
+      : (tenantCompanyId ? { companyId: tenantCompanyId } : {});
+    const assetFilter = Object.keys(assetScope).length > 0 ? { asset: assetScope } : {};
     const totalAssignments = await prisma.custodyAssignment.count({ where: assetFilter });
     const activeAssignments = await prisma.custodyAssignment.count({ where: { active: true, ...assetFilter } });
-    const totalTransfers = await prisma.assetTransfer.count();
+    const totalTransfers = await prisma.assetTransfer.count({ where: assetFilter });
     
     const now = new Date();
     const overdueAssignments = await prisma.custodyAssignment.count({
       where: {
         active: true,
-        expectedReturnDate: { lt: now }
+        expectedReturnDate: { lt: now },
+        ...assetFilter
       }
     });
 
@@ -195,7 +202,13 @@ export async function returnCustody(req, res, next) {
 export async function getTransfers(req, res, next) {
   try {
     const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
-    const transferWhere = tenantCompanyId ? { fromCompanyId: tenantCompanyId } : {};
+    const assetScope = (req.dataScopeFilter && Object.keys(req.dataScopeFilter).length > 0)
+      ? req.dataScopeFilter
+      : (tenantCompanyId ? { companyId: tenantCompanyId } : {});
+    const transferWhere = {
+      ...(tenantCompanyId ? { fromCompanyId: tenantCompanyId } : {}),
+      ...(Object.keys(assetScope).length > 0 ? { asset: assetScope } : {})
+    };
     const transfers = await prisma.assetTransfer.findMany({
       where: transferWhere,
       include: {

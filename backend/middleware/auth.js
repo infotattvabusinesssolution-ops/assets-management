@@ -2,6 +2,7 @@ import jwt from 'jsonwebtoken';
 import { config } from '../config/index.js';
 import prisma from '../config/prisma.js';
 import { isSqlServerConnected } from '../config/db.js';
+import { getEffectiveDataRightsForUser, buildDataScopeWhereClause } from '../modules/admin/dataRights.service.js';
 
 export async function authenticateToken(req, res, next) {
   try {
@@ -68,11 +69,19 @@ export async function authenticateToken(req, res, next) {
     }
 
     req.user = user;
-    // Multi-Tenant Isolation: Attach tenant scoping directly to every authenticated request
+    // Multi-Tenant Isolation & Data Rights Scoping
     const companyId = user.companyId || (user.company && user.company.id) || null;
     req.tenantCompanyId = companyId;
     req.tenantFilter = companyId ? { companyId } : {};
-    req.dataScopeFilter = companyId ? { companyId } : {};
+
+    try {
+      const rights = await getEffectiveDataRightsForUser(user);
+      req.userDataRights = rights;
+      req.dataScopeFilter = buildDataScopeWhereClause(rights, companyId);
+    } catch (_) {
+      req.userDataRights = { allAccess: true };
+      req.dataScopeFilter = companyId ? { companyId } : {};
+    }
 
     next();
   } catch (err) {

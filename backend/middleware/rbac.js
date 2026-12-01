@@ -143,15 +143,17 @@ export function enforceDataScope(req, res, next) {
   }
 
   const user = req.user;
-  const companyId = user.companyId || (user.company && user.company.id) || null;
-  const filter = {};
+  const companyId = req.tenantCompanyId || user.companyId || (user.company && user.company.id) || null;
 
-  // ALWAYS scope to company — no bypass for any role
-  if (companyId) {
-    filter.companyId = companyId;
+  // Preserve granular Data Rights filter attached by authenticateToken (company + department + section + asset group).
+  // Only default to companyId if no granular dataScopeFilter exists yet.
+  if (req.dataScopeFilter && Object.keys(req.dataScopeFilter).length > 0) {
+    if (companyId && !req.dataScopeFilter.companyId && !req.dataScopeFilter.AND && !req.dataScopeFilter.OR) {
+      req.dataScopeFilter.companyId = companyId;
+    }
+  } else {
+    req.dataScopeFilter = companyId ? { companyId } : {};
   }
-
-  req.dataScopeFilter = filter;
 
   // Also set tenantCompanyId for IDOR helpers
   req.tenantCompanyId = companyId;

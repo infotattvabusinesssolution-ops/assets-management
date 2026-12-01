@@ -86,33 +86,43 @@ export async function getAssets(req, res, next) {
       sortOrder = 'desc'
     } = req.query;
 
-    const where = { ...req.dataScopeFilter };
+    const scopeFilter = req.dataScopeFilter || {};
+    const andConditions = [];
+    if (Object.keys(scopeFilter).length > 0) {
+      andConditions.push(scopeFilter);
+    }
 
     // TENANT ISOLATION: Force companyId from authenticated user, ignore query param
-    if (req.tenantCompanyId) {
-      where.companyId = req.tenantCompanyId;
+    if (req.tenantCompanyId && !scopeFilter.companyId) {
+      andConditions.push({ companyId: req.tenantCompanyId });
     }
 
     if (search) {
-      where.OR = [
-        { assetId: { contains: search } },
-        { tagNumber: { contains: search } },
-        { serialNumber: { contains: search } },
-        { description: { contains: search } },
-        { hostname: { contains: search } }
-      ];
+      andConditions.push({
+        OR: [
+          { assetId: { contains: search } },
+          { tagNumber: { contains: search } },
+          { serialNumber: { contains: search } },
+          { description: { contains: search } },
+          { hostname: { contains: search } }
+        ]
+      });
     }
-    if (status) where.lifecycleStatus = status;
-    if (categoryId) where.categoryId = categoryId;
-    if (siteId) where.siteId = siteId;
+    if (status) andConditions.push({ lifecycleStatus: status });
+    if (categoryId) andConditions.push({ categoryId });
+    if (siteId) andConditions.push({ siteId });
     // companyId from query is IGNORED — tenant scoping enforced above
-    if (custodianId) where.custodianId = custodianId;
-    if (condition) where.condition = condition;
+    if (custodianId) andConditions.push({ custodianId });
+    if (condition) andConditions.push({ condition });
+
+    const where = andConditions.length === 0
+      ? {}
+      : (andConditions.length === 1 ? andConditions[0] : { AND: andConditions });
 
     const skip = (parseInt(page, 10) - 1) * parseInt(limit, 10);
     const take = parseInt(limit, 10);
 
-    const baseWhere = { ...req.dataScopeFilter };
+    const baseWhere = { ...scopeFilter };
 
     const [assets, total, countInUse, countMaintenance, countDisposed, countOverdue, countPendingDisposal] = await Promise.all([
       prisma.asset.findMany({
@@ -202,8 +212,10 @@ export async function getAsset360(req, res, next) {
       customFieldValues: { include: { customFieldDef: true } }
     };
 
-    // TENANT ISOLATION: Scope single-asset lookup to user's company
-    const tenantWhere = req.tenantCompanyId ? { companyId: req.tenantCompanyId } : {};
+    // TENANT & DATA RIGHTS ISOLATION: Scope single-asset lookup to user's company, department & section
+    const tenantWhere = (req.dataScopeFilter && Object.keys(req.dataScopeFilter).length > 0)
+      ? req.dataScopeFilter
+      : (req.tenantCompanyId ? { companyId: req.tenantCompanyId } : {});
 
     let asset = await prisma.asset.findFirst({
       where: { id, ...tenantWhere },

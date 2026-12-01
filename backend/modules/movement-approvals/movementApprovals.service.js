@@ -75,14 +75,12 @@ function formatTransfer(transfer, siteMap, roomMap, events, attachments) {
   };
 }
 
-async function allRequests(tenantCompanyId = null) {
+async function allRequests(tenantCompanyId = null, dataScopeFilter = null) {
   if (!isDbConnected()) fail('Database is unavailable. Movement approvals cannot be loaded.', 503);
-  const where = tenantCompanyId ? {
-    OR: [
-      { asset: { companyId: tenantCompanyId } },
-      { requestedBy: { companyId: tenantCompanyId } }
-    ]
-  } : {};
+  const assetScope = (dataScopeFilter && Object.keys(dataScopeFilter).length > 0)
+    ? dataScopeFilter
+    : (tenantCompanyId ? { companyId: tenantCompanyId } : null);
+  const where = assetScope ? { asset: assetScope } : {};
   const transfers = await prisma.assetTransfer.findMany({
     where,
     include: { asset: { include: { category: true, manufacturer: true, model: true, site: true,
@@ -131,14 +129,17 @@ function filteredRequests(records, query = {}) {
 }
 
 export class MovementApprovalsService {
-  static async getKpis(tenantCompanyId = null) {
-    const records = await allRequests(tenantCompanyId);
+  static async getKpis(tenantCompanyId = null, dataScopeFilter = null) {
+    const records = await allRequests(tenantCompanyId, dataScopeFilter);
     const now = new Date();
     const startOfMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+    const assetScope = (dataScopeFilter && Object.keys(dataScopeFilter).length > 0)
+      ? dataScopeFilter
+      : (tenantCompanyId ? { companyId: tenantCompanyId } : null);
     const txWhere = {
       transactionType: 'TRANSFER_APPROVAL_DECISION',
       timestamp: { gte: startOfMonth },
-      ...(tenantCompanyId ? { asset: { companyId: tenantCompanyId } } : {})
+      ...(assetScope ? { asset: assetScope } : {})
     };
     const decisions = await prisma.assetTransaction.findMany({
       where: txWhere,
@@ -152,8 +153,8 @@ export class MovementApprovalsService {
     };
   }
 
-  static async getApprovalRequests(query = {}, tenantCompanyId = null) {
-    const all = await allRequests(tenantCompanyId);
+  static async getApprovalRequests(query = {}, tenantCompanyId = null, dataScopeFilter = null) {
+    const all = await allRequests(tenantCompanyId, dataScopeFilter);
     const filtered = filteredRequests(all, query);
     const page = Math.max(1, Number(query.page) || 1);
     const limit = Math.min(1000, Math.max(1, Number(query.limit) || 10));

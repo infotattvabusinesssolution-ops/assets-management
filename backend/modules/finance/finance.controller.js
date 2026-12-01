@@ -5,7 +5,10 @@ import { annualDepreciationDue } from './annualDepreciation.js';
 export async function getFinancialSummary(req, res, next) {
   try {
     const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
-    const assetWhere = tenantCompanyId ? { asset: { companyId: tenantCompanyId } } : {};
+    const scopeFilter = (req.dataScopeFilter && Object.keys(req.dataScopeFilter).length > 0)
+      ? req.dataScopeFilter
+      : (tenantCompanyId ? { companyId: tenantCompanyId } : {});
+    const assetWhere = Object.keys(scopeFilter).length > 0 ? { asset: scopeFilter } : {};
     const books = await prisma.assetBookValue.findMany({ where: { bookType: 'CORPORATE', ...assetWhere } });
     let totalAssetValue = new Decimal(0);
     let totalAccumulatedDep = new Decimal(0);

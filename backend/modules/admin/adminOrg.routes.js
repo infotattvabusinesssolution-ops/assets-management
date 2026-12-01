@@ -34,6 +34,13 @@ import {
   deleteBusinessUnit
 } from './adminOrg.controller.js';
 
+import {
+  getDataRightsHierarchy,
+  getDataRights,
+  saveDataRights,
+  getMyDataRights
+} from './dataRights.controller.js';
+
 import adminGovernanceRoutes from './adminGovernance.routes.js';
 import { authenticateToken } from '../../middleware/auth.js';
 import { requireRole } from '../../middleware/rbac.js';
@@ -53,6 +60,12 @@ router.put('/users/:id', requireRole('SYS_ADMIN'), updateAdminUser);
 router.patch('/users/:id/toggle-status', requireRole('SYS_ADMIN'), toggleAdminUserStatus);
 router.post('/users/:id/reset-password', requireRole('SYS_ADMIN'), resetAdminUserPassword);
 router.delete('/users/:id', requireRole('SYS_ADMIN'), deleteAdminUser);
+
+// Data Rights Management Routes (Administered by System Administrator)
+router.get('/data-rights/hierarchy', getDataRightsHierarchy);
+router.get('/data-rights/my', getMyDataRights);
+router.get('/data-rights', getDataRights);
+router.post('/data-rights', requireRole('SYS_ADMIN'), saveDataRights);
 
 // Roles & Permissions Routes (Strictly System Administrator only)
 router.get('/roles', requireRole('SYS_ADMIN'), getAdminRoles);

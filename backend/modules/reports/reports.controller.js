@@ -56,34 +56,34 @@ export async function getDashboardKpis(req, res, next) {
       prisma.maintenanceWorkOrder.count({
         where: {
           status: { in: ['OPEN', 'ASSIGNED', 'IN_PROGRESS'] },
-          ...(scopeFilter.companyId ? { asset: { companyId: scopeFilter.companyId } } : {})
+          ...(Object.keys(scopeFilter).length > 0 ? { asset: scopeFilter } : {})
         }
       }).catch(() => 0),
       prisma.warranty.count({
         where: {
           endDate: { lte: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000) },
-          ...(scopeFilter.companyId ? { asset: { companyId: scopeFilter.companyId } } : {})
+          ...(Object.keys(scopeFilter).length > 0 ? { asset: scopeFilter } : {})
         }
       }).catch(() => 0),
       prisma.discoveryMatch.count({
         where: {
           status: { in: ['UNKNOWN', 'CONFLICT'] },
-          ...(scopeFilter.companyId ? { matchedAsset: { companyId: scopeFilter.companyId } } : {})
+          ...(Object.keys(scopeFilter).length > 0 ? { matchedAsset: scopeFilter } : {})
         }
       }).catch(() => 0),
-      prisma.user.count({ where: { active: true, ...(scopeFilter.companyId ? { companyId: scopeFilter.companyId } : {}) } }).catch(() => 0),
-      prisma.receipt.count({ where: scopeFilter.companyId ? { companyId: scopeFilter.companyId } : {} }).catch(() => 0),
+      prisma.user.count({ where: { active: true, ...(req.tenantCompanyId ? { companyId: req.tenantCompanyId } : (scopeFilter.companyId ? { companyId: scopeFilter.companyId } : {})) } }).catch(() => 0),
+      prisma.receipt.count({ where: req.tenantCompanyId ? { companyId: req.tenantCompanyId } : (scopeFilter.companyId ? { companyId: scopeFilter.companyId } : {}) }).catch(() => 0),
       prisma.floorMap.count({
         where: {
           active: true,
-          ...(scopeFilter.companyId ? { floor: { building: { site: { companyId: scopeFilter.companyId } } } } : {})
+          ...(req.tenantCompanyId ? { floor: { building: { site: { companyId: req.tenantCompanyId } } } } : (scopeFilter.companyId ? { floor: { building: { site: { companyId: scopeFilter.companyId } } } } : {}))
         }
       }).catch(() => 0),
-      prisma.maintenanceWorkOrder.count({ where: scopeFilter.companyId ? { asset: { companyId: scopeFilter.companyId } } : {} }).catch(() => 0),
+      prisma.maintenanceWorkOrder.count({ where: Object.keys(scopeFilter).length > 0 ? { asset: scopeFilter } : {} }).catch(() => 0),
       prisma.contract.count({
         where: {
           active: true,
-          ...(scopeFilter.companyId ? { coveredAssets: { some: { asset: { companyId: scopeFilter.companyId } } } } : {})
+          ...(Object.keys(scopeFilter).length > 0 ? { coveredAssets: { some: { asset: scopeFilter } } } : {})
         }
       }).catch(() => 0)
     ]);
@@ -464,8 +464,12 @@ export async function getAssetRegisterReport(req, res, next) {
 // 2. Asset Movement & Transfer History Report
 export async function getMovementReport(req, res, next) {
   try {
+    const scopeFilter = req.dataScopeFilter || {};
     const { fromDate, toDate, transactionType } = req.query;
     const where = {};
+    if (Object.keys(scopeFilter).length > 0) {
+      where.asset = scopeFilter;
+    }
     if (transactionType) where.transactionType = transactionType;
     if (fromDate || toDate) {
       where.timestamp = {};
@@ -619,7 +623,9 @@ export async function getExceptionsReport(req, res, next) {
 // 7. IT Network Discovery Reconciliation Report
 export async function getDiscoveryReport(req, res, next) {
   try {
+    const scopeFilter = req.dataScopeFilter || {};
     const matches = await prisma.discoveryMatch.findMany({
+      where: Object.keys(scopeFilter).length > 0 ? { matchedAsset: scopeFilter } : {},
       include: {
         observation: true,
         matchedAsset: {
@@ -645,8 +651,12 @@ export async function getDiscoveryReport(req, res, next) {
 // 8. Maintenance History & Cost Log Report
 export async function getMaintenanceReport(req, res, next) {
   try {
+    const scopeFilter = req.dataScopeFilter || {};
     const { status, workType, fromDate, toDate } = req.query;
     const where = {};
+    if (Object.keys(scopeFilter).length > 0) {
+      where.asset = scopeFilter;
+    }
     if (status) where.status = status;
     if (workType) where.workType = workType;
     if (fromDate || toDate) {
@@ -671,8 +681,12 @@ export async function getMaintenanceReport(req, res, next) {
 // 9. Warranty & SLA Expiry Schedule Report
 export async function getWarrantyReport(req, res, next) {
   try {
+    const scopeFilter = req.dataScopeFilter || {};
     const { fromDate, toDate } = req.query;
     const where = {};
+    if (Object.keys(scopeFilter).length > 0) {
+      where.asset = scopeFilter;
+    }
     if (fromDate || toDate) {
       where.endDate = {};
       if (fromDate) where.endDate.gte = new Date(fromDate);
