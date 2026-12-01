@@ -650,7 +650,7 @@ export function DataRightsManagement() {
     const cached = selectedUserRole
       ? (savedPermsMap[selectedUserRole.id] || (selectedUserRole.code ? savedPermsMap[selectedUserRole.code] : null))
       : null;
-    if (cached) perms = cached;
+    if (cached && typeof cached === 'object' && Object.keys(cached).length > 0) perms = cached;
     if (typeof perms === 'string') {
       try { perms = JSON.parse(perms); } catch (_) { perms = {}; }
     }

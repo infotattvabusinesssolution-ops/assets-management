@@ -980,9 +980,9 @@ export function UserManagement() {
       try { perms = JSON.parse(perms); } catch (_) { perms = {}; }
     }
 
-    // Check localStorage cache for freshest saved permissions
+    // Check localStorage cache for freshest saved permissions (ignore empty {} cache)
     const cached = savedPermsMap[roleId] || (roleCode ? savedPermsMap[roleCode] : null) || savedPermsMap[roleName];
-    if (cached) {
+    if (cached && typeof cached === 'object' && Object.keys(cached).length > 0) {
       perms = cached;
     }
 
