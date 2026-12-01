@@ -28,7 +28,8 @@ export async function extractDocument(req, res, next) {
 
 export async function checkDuplicates(req, res, next) {
   try {
-    const assets = await prisma.asset.findMany({ where: { active: true } });
+    const scopeFilter = req.dataScopeFilter || {};
+    const assets = await prisma.asset.findMany({ where: { active: true, ...scopeFilter } });
     const serialMap = {};
     const duplicates = [];
 
@@ -54,11 +55,12 @@ export async function checkDuplicates(req, res, next) {
 export async function getHealthInsights(req, res, next) {
   try {
     const { assetId } = req.params;
+    const scopeFilter = req.dataScopeFilter || {};
     const asset = await prisma.asset.findFirst({
       where: {
-        OR: [
-          { id: assetId },
-          { assetId }
+        AND: [
+          { OR: [{ id: assetId }, { assetId }] },
+          scopeFilter
         ]
       }
     });
@@ -229,18 +231,18 @@ export async function askAssistant(req, res, next) {
       );
     }
 
-    const assetWhere = { active: true };
-    if (searchConditions.length > 0) {
-      assetWhere.OR = searchConditions;
-    }
+    const scopeFilter = req.dataScopeFilter || {};
+    const assetWhere = searchConditions.length > 0
+      ? { AND: [{ active: true }, scopeFilter, { OR: searchConditions }] }
+      : { active: true, ...scopeFilter };
 
     // Gather Live Database Context & Relevant RAG Records
     let [totalAssetsCount, missingCount, inServiceCount, totalSites, totalCategories, matchedAssets] = await Promise.all([
-      prisma.asset.count({ where: { active: true } }),
-      prisma.asset.count({ where: { active: true, lifecycleStatus: 'MISSING' } }),
-      prisma.asset.count({ where: { active: true, lifecycleStatus: 'IN_SERVICE' } }),
-      prisma.site.count({ where: { active: true } }),
-      prisma.category.count({ where: { active: true } }),
+      prisma.asset.count({ where: { active: true, ...scopeFilter } }),
+      prisma.asset.count({ where: { active: true, lifecycleStatus: 'MISSING', ...scopeFilter } }),
+      prisma.asset.count({ where: { active: true, lifecycleStatus: 'IN_SERVICE', ...scopeFilter } }),
+      prisma.site.count({ where: { active: true, ...(req.tenantCompanyId ? { companyId: req.tenantCompanyId } : {}) } }),
+      prisma.category.count({ where: { active: true, ...(req.tenantCompanyId ? { companyId: req.tenantCompanyId } : {}) } }),
       prisma.asset.findMany({
         where: assetWhere,
         include: {
@@ -258,7 +260,7 @@ export async function askAssistant(req, res, next) {
     // Fallback: If keyword search returned 0 but active assets exist, fetch recent active assets
     if (matchedAssets.length === 0 && totalAssetsCount > 0) {
       matchedAssets = await prisma.asset.findMany({
-        where: { active: true },
+        where: { active: true, ...scopeFilter },
         include: {
           category: true,
           site: true,

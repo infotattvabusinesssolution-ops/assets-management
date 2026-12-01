@@ -3,6 +3,7 @@ import { config } from '../config/index.js';
 import prisma from '../config/prisma.js';
 import { isSqlServerConnected } from '../config/db.js';
 import { getEffectiveDataRightsForUser, buildDataScopeWhereClause } from '../modules/admin/dataRights.service.js';
+import { getStoredRolePermissions } from '../modules/admin/adminOrg.controller.js';
 
 export async function authenticateToken(req, res, next) {
   try {
@@ -66,6 +67,18 @@ export async function authenticateToken(req, res, next) {
 
     if (!user.active) {
       return res.status(401).json({ success: false, message: 'User account is inactive' });
+    }
+
+    if (user.role) {
+      let rp = user.role.permissions;
+      if (typeof rp === 'string') {
+        try { rp = JSON.parse(rp); } catch (_) { rp = {}; }
+      }
+      const isEmptyRp = !rp || (typeof rp === 'object' && !Array.isArray(rp) && Object.keys(rp).length === 0) || (Array.isArray(rp) && rp.length === 0);
+      if (isEmptyRp) {
+        const stored = getStoredRolePermissions(user.role.id, user.role.code);
+        if (stored) user.role = { ...user.role, permissions: stored };
+      }
     }
 
     req.user = user;

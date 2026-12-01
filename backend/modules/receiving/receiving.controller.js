@@ -1,14 +1,25 @@
 import prisma from '../../config/prisma.js';
 import { ReceivingService } from './receiving.service.js';
 import { listPurchaseOrders, findPurchaseOrder, storePurchaseOrder, listSuppliers } from './receiving.live.js';
+import { getScopedMasterFilters } from '../admin/dataRights.service.js';
 
 export async function getReceipts(req, res, next) {
   try {
     const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
+    const taxScope = getScopedMasterFilters(req);
     const where = {
       status: { not: 'PURCHASE_ORDER' },
       ...(tenantCompanyId ? { companyId: tenantCompanyId } : {})
     };
+    if (taxScope.isRestricted && taxScope.hasTaxScope) {
+      if (taxScope.categoryIds.length > 0 && !taxScope.allowAllCategoriesForSubGroupIds.length && !taxScope.allowAllSubGroupsForGroupIds.length) {
+        where.lineItems = { some: { categoryId: { in: taxScope.categoryIds } } };
+      } else if (taxScope.assetSubGroupIds.length > 0 && !taxScope.allowAllSubGroupsForGroupIds.length) {
+        where.lineItems = { some: { category: { assetSubGroupId: { in: taxScope.assetSubGroupIds } } } };
+      } else if (taxScope.assetGroupIds.length > 0) {
+        where.lineItems = { some: { category: { assetSubGroup: { assetGroupId: { in: taxScope.assetGroupIds } } } } };
+      }
+    }
     const receipts = await prisma.receipt.findMany({
       where,
       include: {
@@ -58,10 +69,13 @@ export async function getReceivingStats(req, res, next) {
       }
     }
 
+    const scopeFilter = (req.dataScopeFilter && Object.keys(req.dataScopeFilter).length > 0)
+      ? req.dataScopeFilter
+      : (tenantCompanyId ? { companyId: tenantCompanyId } : {});
     const stagedAssetsCount = await prisma.asset.count({
       where: {
         lifecycleStatus: 'RECEIVED',
-        ...(tenantCompanyId ? { companyId: tenantCompanyId } : {})
+        ...scopeFilter
       }
     });
 

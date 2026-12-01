@@ -3,10 +3,13 @@ import prisma from '../../config/prisma.js';
 export async function getContracts(req, res, next) {
   try {
     const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
-    const where = tenantCompanyId ? {
+    const scopeFilter = (req.dataScopeFilter && Object.keys(req.dataScopeFilter).length > 0)
+      ? req.dataScopeFilter
+      : (tenantCompanyId ? { companyId: tenantCompanyId } : null);
+    const where = scopeFilter ? {
       coveredAssets: {
         some: {
-          asset: { companyId: tenantCompanyId }
+          asset: scopeFilter
         }
       }
     } : {};
@@ -65,7 +68,12 @@ export async function createContract(req, res, next) {
 
 export async function getWarranties(req, res, next) {
   try {
+    const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
+    const scopeFilter = (req.dataScopeFilter && Object.keys(req.dataScopeFilter).length > 0)
+      ? req.dataScopeFilter
+      : (tenantCompanyId ? { companyId: tenantCompanyId } : null);
     const warranties = await prisma.warranty.findMany({
+      where: scopeFilter ? { asset: scopeFilter } : {},
       include: {
         asset: {
           select: {
@@ -125,9 +133,17 @@ export async function createWarranty(req, res, next) {
 
 export async function getContractSummary(req, res, next) {
   try {
+    const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
+    const scopeFilter = (req.dataScopeFilter && Object.keys(req.dataScopeFilter).length > 0)
+      ? req.dataScopeFilter
+      : (tenantCompanyId ? { companyId: tenantCompanyId } : null);
     const [contracts, warranties] = await Promise.all([
-      prisma.contract.findMany(),
-      prisma.warranty.findMany()
+      prisma.contract.findMany({
+        where: scopeFilter ? { coveredAssets: { some: { asset: scopeFilter } } } : {}
+      }),
+      prisma.warranty.findMany({
+        where: scopeFilter ? { asset: scopeFilter } : {}
+      })
     ]);
 
     const now = new Date();

@@ -41,10 +41,21 @@ export async function getDataRights(req, res) {
     const fallback = {
       allAccess: true,
       scopes: [],
+      taxonomyScopes: [],
       companyIds: [],
       departmentIds: [],
       sectionIds: [],
-      assetGroupIds: []
+      assetGroupIds: [],
+      assetSubGroupIds: [],
+      categoryIds: [],
+      subCategoryIds: [],
+      assetIds: [],
+      assetRestricted: false,
+      siteIds: [],
+      siteRestricted: false,
+      locationLevelIds: [],
+      masterScopes: null,
+      moduleScopes: null
     };
 
     res.json({
@@ -66,10 +77,21 @@ export async function saveDataRights(req, res) {
       targetId,
       allAccess = false,
       scopes = [],
+      taxonomyScopes = [],
       companyIds = [],
       departmentIds = [],
       sectionIds = [],
-      assetGroupIds = []
+      assetGroupIds = [],
+      assetSubGroupIds = [],
+      categoryIds = [],
+      subCategoryIds = [],
+      assetIds = [],
+      assetRestricted = false,
+      siteIds = [],
+      siteRestricted = false,
+      locationLevelIds = [],
+      masterScopes = null,
+      moduleScopes = null
     } = req.body;
 
     if (!targetId) {
@@ -91,10 +113,21 @@ export async function saveDataRights(req, res) {
     const saved = await saveDataRightsForTarget(targetType, targetId, {
       allAccess: Boolean(allAccess),
       scopes: safeScopes,
+      taxonomyScopes: Array.isArray(taxonomyScopes) ? taxonomyScopes : [],
       companyIds: safeCompanyIds,
       departmentIds: Array.isArray(departmentIds) ? departmentIds : [],
       sectionIds: Array.isArray(sectionIds) ? sectionIds : [],
-      assetGroupIds: Array.isArray(assetGroupIds) ? assetGroupIds : []
+      assetGroupIds: Array.isArray(assetGroupIds) ? assetGroupIds : [],
+      assetSubGroupIds: Array.isArray(assetSubGroupIds) ? assetSubGroupIds : [],
+      categoryIds: Array.isArray(categoryIds) ? categoryIds : [],
+      subCategoryIds: Array.isArray(subCategoryIds) ? subCategoryIds : [],
+      assetIds: Array.isArray(assetIds) ? assetIds : [],
+      assetRestricted: Boolean(assetRestricted),
+      siteIds: Array.isArray(siteIds) ? siteIds : [],
+      siteRestricted: Boolean(siteRestricted),
+      locationLevelIds: Array.isArray(locationLevelIds) ? locationLevelIds : [],
+      masterScopes: (masterScopes && typeof masterScopes === 'object' && !Array.isArray(masterScopes)) ? masterScopes : null,
+      moduleScopes: (moduleScopes && typeof moduleScopes === 'object' && !Array.isArray(moduleScopes)) ? moduleScopes : null
     });
 
     res.json({

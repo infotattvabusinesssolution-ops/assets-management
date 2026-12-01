@@ -55,18 +55,24 @@ class TaggingServiceStore {
       tagStatus = '',
       custodian = '',
       assetStatus = '',
-      companyId = ''
+      companyId = '',
+      dataScopeFilter = null
     } = filters;
 
     if (!isSqlServerConnected) throw new Error('Database is unavailable.');
     {
-        const where = {};
-        if (companyId) where.companyId = companyId;
-        if (barcode) where.OR = [{ barcode }, { assetId: barcode }];
-        if (rfid) where.OR = [{ rfidEpc: rfid }, { tagNumber: rfid }];
-        if (assetNumber) where.assetId = { contains: assetNumber };
-        if (serialNumber) where.serialNumber = { contains: serialNumber };
-        if (assetName) where.description = { contains: assetName };
+        const andClauses = [];
+        if (dataScopeFilter && Object.keys(dataScopeFilter).length > 0) {
+          andClauses.push(dataScopeFilter);
+        }
+        if (companyId) andClauses.push({ companyId });
+        if (barcode) andClauses.push({ OR: [{ barcode }, { assetId: barcode }] });
+        if (rfid) andClauses.push({ OR: [{ rfidEpc: rfid }, { tagNumber: rfid }] });
+        if (assetNumber) andClauses.push({ assetId: { contains: assetNumber } });
+        if (serialNumber) andClauses.push({ serialNumber: { contains: serialNumber } });
+        if (assetName) andClauses.push({ description: { contains: assetName } });
+
+        const where = andClauses.length === 0 ? {} : (andClauses.length === 1 ? andClauses[0] : { AND: andClauses });
 
         const dbAssets = await prisma.asset.findMany({
         where,
@@ -458,12 +464,15 @@ class TaggingServiceStore {
   }
 
   // Get Tagging Summary Counts
-  async getTaggingSummary(tenantCompanyId = null) {
+  async getTaggingSummary(tenantCompanyId = null, dataScopeFilter = null) {
     if (isSqlServerConnected) {
       try {
+        const scope = (dataScopeFilter && Object.keys(dataScopeFilter).length > 0)
+          ? dataScopeFilter
+          : (tenantCompanyId ? { companyId: tenantCompanyId } : {});
         const baseWhere = {
           active: true,
-          ...(tenantCompanyId ? { companyId: tenantCompanyId } : {})
+          ...scope
         };
         const total = await prisma.asset.count({ where: baseWhere });
         const tagged = await prisma.asset.count({ where: { ...baseWhere, tagNumber: { not: null } } });
@@ -480,13 +489,16 @@ class TaggingServiceStore {
   }
 
   // Get Recent Tagged Assets
-  async getRecentTagged(limit = 10, tenantCompanyId = null) {
+  async getRecentTagged(limit = 10, tenantCompanyId = null, dataScopeFilter = null) {
     if (isSqlServerConnected) {
       try {
+        const assetScope = (dataScopeFilter && Object.keys(dataScopeFilter).length > 0)
+          ? dataScopeFilter
+          : (tenantCompanyId ? { companyId: tenantCompanyId } : null);
         const dbTags = await prisma.tag.findMany({
           where: {
             assetId: { not: null },
-            ...(tenantCompanyId ? { asset: { companyId: tenantCompanyId } } : {})
+            ...(assetScope ? { asset: assetScope } : {})
           },
           include: { asset: true },
           orderBy: { updatedAt: 'desc' },

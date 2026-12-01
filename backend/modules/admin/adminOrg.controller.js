@@ -1,3 +1,6 @@
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
 import bcrypt from 'bcryptjs';
 import prisma from '../../config/prisma.js';
 import { isSqlServerConnected } from '../../config/db.js';
@@ -6,6 +9,49 @@ import { getPolicyForCompany, validatePasswordAgainstPolicy, generateCompliantPa
 import { validateCanAddCompany, validateCanAddUser } from './license.service.js';
 import { sendNewUserWelcomeEmail } from '../../config/mailer.js';
 import { deleteCompanyCascade } from './superAdmin.service.js';
+import { getScopedMasterFilters } from './dataRights.service.js';
+
+const __adminFilename = fileURLToPath(import.meta.url);
+const __adminDirname = path.dirname(__adminFilename);
+const ROLE_PERMS_FILE = path.resolve(__adminDirname, '../../data/role_permissions_store.json');
+
+let rolePermsStore = {};
+try {
+  if (fs.existsSync(ROLE_PERMS_FILE)) {
+    const parsed = JSON.parse(fs.readFileSync(ROLE_PERMS_FILE, 'utf-8'));
+    if (parsed && typeof parsed === 'object') rolePermsStore = parsed;
+  }
+} catch (_) {}
+
+function saveRolePermsToStore(roleId, roleCode, perms) {
+  if (!perms || (typeof perms === 'object' && !Array.isArray(perms) && Object.keys(perms).length === 0)) return;
+  try {
+    if (roleId) rolePermsStore[roleId] = perms;
+    if (roleCode) rolePermsStore[roleCode] = perms;
+    const dir = path.dirname(ROLE_PERMS_FILE);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(ROLE_PERMS_FILE, JSON.stringify(rolePermsStore, null, 2), 'utf-8');
+  } catch (_) {}
+}
+
+export function getStoredRolePermissions(roleId, roleCode) {
+  return (roleId && rolePermsStore[roleId]) || (roleCode && rolePermsStore[roleCode]) || null;
+}
+
+let roleColumnWidened = false;
+async function ensureRolePermissionsColumnMax() {
+  if (roleColumnWidened || !isSqlServerConnected) return;
+  try {
+    await prisma.$executeRawUnsafe(`
+      IF EXISTS (
+        SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS
+        WHERE TABLE_NAME = 'roles' AND COLUMN_NAME = 'permissions' AND CHARACTER_MAXIMUM_LENGTH > 0
+      )
+      ALTER TABLE roles ALTER COLUMN permissions NVARCHAR(MAX) NULL;
+    `);
+    roleColumnWidened = true;
+  } catch (_) {}
+}
 
 // ==========================================
 // SEED DATA PRE-LOADED WITH SCREENSHOT MATCH
@@ -269,6 +315,23 @@ export async function getAdminUsers(req, res) {
 
     const tenantCompanyId = (!isSuperAdminPlatform && userCompanyId) ? userCompanyId : (requestedCompanyId || userCompanyId);
     const userWhere = tenantCompanyId ? { companyId: tenantCompanyId } : {};
+
+    const masterScope = getScopedMasterFilters(req);
+    if (masterScope.isRestricted && masterScope.hasOrgScope && masterScope.allowAllDeptsForCompIds.length === 0) {
+      const orUsr = [];
+      if (masterScope.allowAllSectionsForDeptIds.length > 0) {
+        orUsr.push({ departmentId: { in: masterScope.allowAllSectionsForDeptIds } });
+      }
+      if (masterScope.sectionIds.length > 0) {
+        orUsr.push({ costCenterId: { in: masterScope.sectionIds } });
+      }
+      if (orUsr.length === 0 && masterScope.departmentIds.length > 0) {
+        orUsr.push({ departmentId: { in: masterScope.departmentIds } });
+      }
+      if (orUsr.length === 1) Object.assign(userWhere, orUsr[0]);
+      else if (orUsr.length > 1) userWhere.AND = [{ OR: orUsr }];
+      else userWhere.id = '__no_data_access__';
+    }
 
     let dbUsers = [];
     try {
@@ -850,23 +913,31 @@ export async function getAdminRoles(req, res) {
     });
 
     if (dbRoles && dbRoles.length > 0) {
-      const mapped = dbRoles.map(r => ({
-        id: r.id,
-        name: r.name,
-        code: r.code,
-        companyId: r.companyId,
-        companyName: r.company?.name || null,
-        company: r.company || null,
-        description: r.description || `Enterprise ${r.name} role`,
-        roleType: r.isSystem ? 'System Role' : 'Custom Role',
-        userCount: r.users ? r.users.length : 0,
-        status: r.active ? 'Active' : 'Inactive',
-        active: r.active,
-        dateCreated: new Date(r.createdAt).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }),
-        createdBy: r.isSystem ? 'System Setup' : 'Administrator',
-        isSystem: Boolean(r.isSystem),
-        permissions: r.permissions ? (typeof r.permissions === 'string' ? (r.permissions.startsWith('[') || r.permissions.startsWith('{') ? JSON.parse(r.permissions) : r.permissions) : r.permissions) : {}
-      }));
+      const mapped = dbRoles.map(r => {
+        let parsedPerms = r.permissions ? (typeof r.permissions === 'string' ? ((r.permissions.startsWith('[') || r.permissions.startsWith('{')) ? JSON.parse(r.permissions) : r.permissions) : r.permissions) : {};
+        const isEmptyObj = parsedPerms && typeof parsedPerms === 'object' && !Array.isArray(parsedPerms) && Object.keys(parsedPerms).length === 0;
+        if (isEmptyObj || (Array.isArray(parsedPerms) && parsedPerms.length === 0)) {
+          const backedUp = getStoredRolePermissions(r.id, r.code);
+          if (backedUp) parsedPerms = backedUp;
+        }
+        return {
+          id: r.id,
+          name: r.name,
+          code: r.code,
+          companyId: r.companyId,
+          companyName: r.company?.name || null,
+          company: r.company || null,
+          description: r.description || `Enterprise ${r.name} role`,
+          roleType: r.isSystem ? 'System Role' : 'Custom Role',
+          userCount: r.users ? r.users.length : 0,
+          status: r.active ? 'Active' : 'Inactive',
+          active: r.active,
+          dateCreated: new Date(r.createdAt).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }),
+          createdBy: r.isSystem ? 'System Setup' : 'Administrator',
+          isSystem: Boolean(r.isSystem),
+          permissions: parsedPerms
+        };
+      });
       return res.json({ success: true, roles: mapped, total: mapped.length, availableModules: DEFAULT_PERMISSIONS });
     }
     const filteredMemoryRoles = targetCompanyId
@@ -940,6 +1011,7 @@ export async function createAdminRole(req, res) {
 
     let createdDbRole = null;
     try {
+      await ensureRolePermissionsColumnMax();
       createdDbRole = await prisma.role.create({
         data: {
           name: trimmedName,
@@ -982,6 +1054,7 @@ export async function createAdminRole(req, res) {
       permissions: data.permissions || {}
     };
 
+    saveRolePermsToStore(createdDbRole.id, createdDbRole.code, data.permissions || {});
     memoryRoles.unshift(mappedRole);
 
     return res.status(201).json({
@@ -1055,8 +1128,10 @@ export async function updateAdminRole(req, res) {
       if (data.active !== undefined) updateData.active = Boolean(data.active);
       if (data.permissions !== undefined) {
         updateData.permissions = typeof data.permissions === 'object' ? JSON.stringify(data.permissions) : String(data.permissions);
+        saveRolePermsToStore(targetRole.id, targetRole.code, data.permissions);
       }
 
+      await ensureRolePermissionsColumnMax();
       const updated = await prisma.role.update({
         where: { id: targetRole.id },
         data: updateData,
@@ -1362,6 +1437,11 @@ export async function getDepartmentsList(req, res) {
     const isSuperAdmin = req.user?.role?.code === 'SUPER_ADMIN';
     const where = (tenantCompanyId && !isSuperAdmin) ? { companyId: tenantCompanyId } : {};
 
+    const masterScope = getScopedMasterFilters(req);
+    if (masterScope.isRestricted && masterScope.hasOrgScope && masterScope.allowAllDeptsForCompIds.length === 0) {
+      where.id = { in: masterScope.departmentIds.length > 0 ? masterScope.departmentIds : ['__no_data_access__'] };
+    }
+
     const dbDepts = await prisma.department.findMany({
       where,
       include: { company: true },
@@ -1423,6 +1503,16 @@ export async function getCostCentersList(req, res) {
     const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
     const isSuperAdmin = req.user?.role?.code === 'SUPER_ADMIN';
     const where = (tenantCompanyId && !isSuperAdmin) ? { companyId: tenantCompanyId } : {};
+
+    const masterScope = getScopedMasterFilters(req);
+    if (masterScope.isRestricted && masterScope.hasOrgScope && masterScope.allowAllDeptsForCompIds.length === 0) {
+      const orSec = [];
+      if (masterScope.sectionIds.length > 0) orSec.push({ id: { in: masterScope.sectionIds } });
+      if (masterScope.allowAllSectionsForDeptIds.length > 0) orSec.push({ departmentId: { in: masterScope.allowAllSectionsForDeptIds } });
+      if (orSec.length === 1) Object.assign(where, orSec[0]);
+      else if (orSec.length > 1) where.AND = [{ OR: orSec }];
+      else where.id = '__no_data_access__';
+    }
 
     const dbCC = await prisma.section.findMany({
       where,

@@ -2,6 +2,11 @@ import prisma from '../../config/prisma.js';
 import { randomUUID } from 'node:crypto';
 import { resolveDbUserId } from '../assets/asset.controller.js';
 
+const tenantCompanyScope = req => {
+  const companyId = req.tenantCompanyId || req.user?.companyId || req.dataScopeFilter?.companyId || null;
+  return companyId ? { companyId } : {};
+};
+
 // Status transition validation matrix according to FSD rules:
 // Open -> Assigned -> In Progress -> On Hold -> Completed -> Verified/Closed
 const ALLOWED_TRANSITIONS = {
@@ -104,7 +109,7 @@ export async function getMaintenanceAssets(req, res, next) {
 export async function getMaintenanceTechnicians(req, res, next) {
   try {
     const technicians = await prisma.user.findMany({
-      where: { active: true, ...(req.dataScopeFilter?.companyId ? { companyId: req.dataScopeFilter.companyId } : {}) },
+      where: { active: true, ...tenantCompanyScope(req) },
       select: { id: true, fullName: true, username: true, email: true, role: { select: { code: true, name: true } } },
       orderBy: { fullName: 'asc' }
     });
@@ -266,7 +271,7 @@ export async function updateWorkOrder(req, res, next) {
     }
     if ('vendorId' in req.body) {
       if (req.body.vendorId) {
-        const provider = await prisma.serviceProvider.findFirst({ where: { id: req.body.vendorId, ...(req.body.vendorId === current.vendorId ? {} : { status: 'ACTIVE' }), ...(req.dataScopeFilter?.companyId ? { companyId: req.dataScopeFilter.companyId } : {}) }, select: { id: true, providerName: true } });
+        const provider = await prisma.serviceProvider.findFirst({ where: { id: req.body.vendorId, ...(req.body.vendorId === current.vendorId ? {} : { status: 'ACTIVE' }), ...tenantCompanyScope(req) }, select: { id: true, providerName: true } });
         if (!provider) return res.status(400).json({ success: false, message: 'Choose an active service provider.' });
         data.vendorId = provider.id;
         data.vendorName = provider.providerName;
@@ -276,7 +281,7 @@ export async function updateWorkOrder(req, res, next) {
       }
     } else if ('vendorName' in req.body) {
       const name = String(req.body.vendorName || '').trim();
-      const provider = name ? await prisma.serviceProvider.findFirst({ where: { providerName: name, status: 'ACTIVE', ...(req.dataScopeFilter?.companyId ? { companyId: req.dataScopeFilter.companyId } : {}) }, select: { id: true, providerName: true } }) : null;
+      const provider = name ? await prisma.serviceProvider.findFirst({ where: { providerName: name, status: 'ACTIVE', ...tenantCompanyScope(req) }, select: { id: true, providerName: true } }) : null;
       if (name && !provider) return res.status(400).json({ success: false, message: 'Choose an active service provider.' });
       data.vendorId = provider?.id || null;
       data.vendorName = provider?.providerName || null;
@@ -398,7 +403,7 @@ export async function updateWorkOrderStatus(req, res, next) {
       return res.status(400).json({ success: false, message: 'Use the Close Work Order form to record completion details.' });
     }
     if (assignedTechnicianId) {
-      const technician = await prisma.user.findFirst({ where: { id: assignedTechnicianId, active: true, ...(req.dataScopeFilter?.companyId ? { companyId: req.dataScopeFilter.companyId } : {}) }, select: { id: true } });
+      const technician = await prisma.user.findFirst({ where: { id: assignedTechnicianId, active: true, ...tenantCompanyScope(req) }, select: { id: true } });
       if (!technician) return res.status(400).json({ success: false, message: 'Choose an active technician.' });
     }
     if (status === 'ASSIGNED' && !(assignedTechnicianId || currentWO.assignedTechnicianId)) {

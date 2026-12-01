@@ -5,6 +5,39 @@ import crypto from 'crypto';
 import prisma from '../../config/prisma.js';
 import { isDbConnected } from '../../config/db.js';
 import { validateCanAddCompany } from '../admin/license.service.js';
+import { getScopedMasterFilters } from '../admin/dataRights.service.js';
+
+function filterListByMasterScope(list, req, scopeKey) {
+  const scope = getScopedMasterFilters(req);
+  if (!scope.isRestricted || !scope.masterScopes || !Array.isArray(scope.masterScopes[scopeKey])) {
+    return list;
+  }
+  const allowedSet = new Set(scope.masterScopes[scopeKey]);
+  return (list || []).filter(item => allowedSet.has(item.id));
+}
+
+function filterSubCategoriesByDataRights(list, req) {
+  const scope = getScopedMasterFilters(req);
+  if (!scope.isRestricted) {
+    return list;
+  }
+  if (!scope.hasTaxScope) {
+    return [];
+  }
+  const allowedSubCats = new Set(scope.subCategoryIds || []);
+  const allowAllByCat = new Set(scope.allowAllSubCategoriesForCategoryIds || []);
+  const allowAllBySubGrp = new Set(scope.allowAllCategoriesForSubGroupIds || []);
+  const allowAllByGrp = new Set(scope.allowAllSubGroupsForGroupIds || []);
+  const allowedCats = new Set(scope.categoryIds || []);
+
+  return (list || []).filter(sc =>
+    allowedSubCats.has(sc.id) ||
+    (sc.categoryId && allowAllByCat.has(sc.categoryId)) ||
+    (sc.assetSubGroupId && allowAllBySubGrp.has(sc.assetSubGroupId)) ||
+    (sc.assetGroupId && allowAllByGrp.has(sc.assetGroupId)) ||
+    (sc.categoryId && allowedSubCats.size === 0 && allowedCats.has(sc.categoryId))
+  );
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -527,6 +560,7 @@ export async function getAssetGroups(req, res, next) {
         id: r.id,
         code: r.code,
         name: r.name,
+        companyId: r.companyId || null,
         description: r.description || '',
         assetType: r.assetType || 'Both',
         assetTypeLabel: typeLabel,
@@ -562,6 +596,13 @@ export async function getAssetGroups(req, res, next) {
 
     if (req.query.includeInactive !== 'true') {
       assetGroups = assetGroups.filter(g => g.status === 'Active' || g.active === true);
+    }
+
+    const masterScope = getScopedMasterFilters(req);
+    if (masterScope.isRestricted) {
+      assetGroups = masterScope.hasTaxScope
+        ? assetGroups.filter(g => masterScope.assetGroupIds.includes(g.id))
+        : [];
     }
 
     res.json({ success: true, assetGroups });
@@ -1396,7 +1437,11 @@ export async function getSites(req, res, next) {
 
           inMemoryLocations = resolved;
           writeLocationsToFile(resolved);
-          return res.json({ success: true, sites: resolved });
+          const masterScope = getScopedMasterFilters(req);
+          const scopedSites = (masterScope.isRestricted && masterScope.hasSiteScope)
+            ? resolved.filter(loc => masterScope.siteIds.includes(loc.id))
+            : resolved;
+          return res.json({ success: true, sites: scopedSites });
           }
         }
       } catch (dbErr) {
@@ -1406,7 +1451,11 @@ export async function getSites(req, res, next) {
 
     const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
     const filteredMem = inMemoryLocations.filter(loc => !tenantCompanyId || loc.companyId === tenantCompanyId);
-    const resolvedMem = filteredMem.map(loc => ({
+    const masterScope = getScopedMasterFilters(req);
+    const scopedMem = (masterScope.isRestricted && masterScope.hasSiteScope)
+      ? filteredMem.filter(loc => masterScope.siteIds.includes(loc.id))
+      : filteredMem;
+    const resolvedMem = scopedMem.map(loc => ({
       ...loc,
       fullPath: loc.fullPath || computeLocationFullPath(loc, filteredMem)
     }));
@@ -2004,8 +2053,9 @@ export async function getCategories(req, res, next) {
 
     if (isDbConnected()) {
       try {
+        const safeComp = tenantCompanyId ? String(tenantCompanyId).replace(/'/g, "''") : '';
         const tenantFilter = (tenantCompanyId && !isSuperAdmin)
-          ? `(c.companyId = '${tenantCompanyId.replace(/'/g, "''")}' OR c.companyId IS NULL)`
+          ? `(c.companyId = '${safeComp}' OR (c.companyId IS NULL AND ag.companyId = '${safeComp}'))`
           : '1=1';
         const activeFilter = req.query.includeInactive !== 'false' ? '' : 'AND c.active = 1';
         let subGroupFilter = '';
@@ -2017,8 +2067,10 @@ export async function getCategories(req, res, next) {
           SELECT c.*, 
                  sg.name as subGroupName, 
                  sg.active as subGroupActive, 
+                 sg.assetGroupId as assetGroupId,
                  ag.name as groupName, 
-                 ag.active as groupActive
+                 ag.active as groupActive,
+                 ag.companyId as groupCompanyId
           FROM categories c
           LEFT JOIN asset_sub_groups sg ON c.assetSubGroupId = sg.id
           LEFT JOIN asset_groups ag ON sg.assetGroupId = ag.id
@@ -2026,7 +2078,7 @@ export async function getCategories(req, res, next) {
           ORDER BY c.name ASC
         `;
         const rows = await prisma.$queryRawUnsafe(query);
-        const enriched = (rows || []).map(c => {
+        let enriched = (rows || []).map(c => {
           const descClass = (c.description || '').match(/\[class:([^\]]+)\]/)?.[1];
           const descGroup = (c.description || '').match(/\[group:([^\]]+)\]/)?.[1];
           const subGroupName = c.subGroupName || descClass || '';
@@ -2035,9 +2087,11 @@ export async function getCategories(req, res, next) {
           const isGroupActive = c.groupActive !== undefined && c.groupActive !== null ? Boolean(c.groupActive) : true;
           return {
             ...c,
+            companyId: c.companyId || c.groupCompanyId || null,
             active: Boolean(c.active),
             isSerialized: Boolean(c.isSerialized),
             assetSubGroupId: c.assetSubGroupId || null,
+            assetGroupId: c.assetGroupId || null,
             subGroupName,
             className: subGroupName,
             groupName: groupName || '-',
@@ -2045,6 +2099,16 @@ export async function getCategories(req, res, next) {
             groupActive: isGroupActive
           };
         });
+        const masterScope = getScopedMasterFilters(req);
+        if (masterScope.isRestricted) {
+          enriched = masterScope.hasTaxScope
+            ? enriched.filter(c =>
+                masterScope.categoryIds.includes(c.id) ||
+                (c.assetSubGroupId && masterScope.allowAllCategoriesForSubGroupIds.includes(c.assetSubGroupId)) ||
+                (c.assetGroupId && masterScope.allowAllSubGroupsForGroupIds.includes(c.assetGroupId))
+              )
+            : [];
+        }
         return res.json({ success: true, categories: enriched });
       } catch (dbErr) {
         console.warn('DB getCategories query failed, falling back:', dbErr.message);
@@ -2836,6 +2900,7 @@ export async function getAssetSubGroups(req, res, next) {
             id: r.id,
             code: r.code,
             name: r.name,
+            companyId: r.companyId || null,
             assetGroupId: r.assetGroupId || null,
             assetGroupName: resolvedGroup,
             groupName: resolvedGroup,
@@ -2850,7 +2915,16 @@ export async function getAssetSubGroups(req, res, next) {
           };
         });
         writeAssetSubGroupsToFile(list);
-        return res.json({ success: true, assetSubGroups: list, assetClasses: list });
+        const masterScope = getScopedMasterFilters(req);
+        const scopedList = masterScope.isRestricted
+          ? (masterScope.hasTaxScope
+              ? list.filter(sg =>
+                  masterScope.assetSubGroupIds.includes(sg.id) ||
+                  (sg.assetGroupId && masterScope.allowAllSubGroupsForGroupIds.includes(sg.assetGroupId))
+                )
+              : [])
+          : list;
+        return res.json({ success: true, assetSubGroups: scopedList, assetClasses: scopedList });
       } catch (dbErr) {
         console.warn('DB getAssetSubGroups skipped:', dbErr.message);
       }
@@ -3415,6 +3489,7 @@ export async function getSubCategories(req, res, next) {
             id: r.id,
             code: r.code,
             name: r.name,
+            companyId: r.companyId || null,
             categoryId: r.categoryId || null,
             categoryName: resolvedCatName,
             assetSubGroupId: r.assetSubGroupId || null,
@@ -3435,14 +3510,16 @@ export async function getSubCategories(req, res, next) {
           };
         });
         writeSubCategoriesToFile(list);
-        return res.json({ success: true, subCategories: list, assetClasses: list });
+        const scopedDbList = filterSubCategoriesByDataRights(list, req);
+        return res.json({ success: true, subCategories: scopedDbList, assetClasses: scopedDbList });
       } catch (dbErr) {
         console.warn('DB getSubCategories skipped:', dbErr.message);
       }
     }
     const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
     const memList = readSubCategoriesFromFile().filter(s => !tenantCompanyId || s.companyId === tenantCompanyId);
-    const list = req.query.includeInactive !== 'false' ? memList : memList.filter(s => s.active !== false);
+    const activeList = req.query.includeInactive !== 'false' ? memList : memList.filter(s => s.active !== false);
+    const list = filterSubCategoriesByDataRights(activeList, req);
     res.json({ success: true, subCategories: list, assetClasses: list });
   } catch (err) { next(err); }
 }
@@ -3932,12 +4009,25 @@ export async function deleteAssetClass(req, res, next) {
 
 export async function getDepreciationPolicies(req, res, next) {
   try {
+    const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
+    const isSuperAdmin = req.user?.role === 'SUPER_ADMIN' || req.user?.role?.code === 'SUPER_ADMIN' || req.user?.role?.code === 'PLATFORM_SUPER_ADMIN';
+    const catWhere = (tenantCompanyId && !isSuperAdmin)
+      ? {
+          OR: [
+            { companyId: tenantCompanyId },
+            { companyId: null, assetSubGroup: { assetGroup: { companyId: tenantCompanyId } } }
+          ]
+        }
+      : {};
+
     const categories = await prisma.category.findMany({
+      where: catWhere,
       orderBy: { name: 'asc' },
       select: {
-        id: true, code: true, name: true, active: true, description: true,
+        id: true, code: true, name: true, active: true, description: true, companyId: true,
         depreciationMethod: true, annualDepreciationRatePercent: true,
-        defaultUsefulLifeMonths: true, defaultResidualValuePercent: true
+        defaultUsefulLifeMonths: true, defaultResidualValuePercent: true,
+        assetSubGroup: { select: { assetGroup: { select: { companyId: true } } } }
       }
     });
 
@@ -3947,6 +4037,7 @@ export async function getDepreciationPolicies(req, res, next) {
       const subCatMatch = (c.description || '').match(/\[subCat:([^\]]+)\]/);
       return {
         ...c,
+        companyId: c.companyId || c.assetSubGroup?.assetGroup?.companyId || null,
         totalSalvageValue: salvageMatch ? Number(salvageMatch[1]) : 0,
         minCapitalizationValue: minCapMatch ? Number(minCapMatch[1]) : 0,
         subCategoryId: subCatMatch ? subCatMatch[1] : null
@@ -3957,17 +4048,24 @@ export async function getDepreciationPolicies(req, res, next) {
     if (isDbConnected()) {
       try {
         await ensureSubCategoriesTable();
+        const subTenantFilter = (tenantCompanyId && !isSuperAdmin)
+          ? `WHERE companyId = '${String(tenantCompanyId).replace(/'/g, "''")}'`
+          : '';
         subCategories = await prisma.$queryRawUnsafe(`
-          SELECT id, code, name, categoryId, categoryName, lifeInMonths, prefix, minCapitalizationValue, active
+          SELECT id, code, name, categoryId, categoryName, lifeInMonths, prefix, minCapitalizationValue, companyId, active
           FROM sub_categories
+          ${subTenantFilter}
         `);
       } catch (_) {}
     }
     if (!subCategories || subCategories.length === 0) {
-      subCategories = readSubCategoriesFromFile();
+      subCategories = readSubCategoriesFromFile().filter(s => !tenantCompanyId || isSuperAdmin || s.companyId === tenantCompanyId);
     }
 
-    res.json({ success: true, categories: enriched, subCategories });
+    const scopedCategories = filterListByMasterScope(enriched, req, 'depreciation');
+    const scopedSubs = filterSubCategoriesByDataRights(subCategories, req);
+
+    res.json({ success: true, categories: scopedCategories, subCategories: scopedSubs });
   } catch (err) { next(err); }
 }
 
@@ -4040,7 +4138,7 @@ export async function getManufacturers(req, res, next) {
     if (isDbConnected()) {
       try {
         const tenantFilter = (tenantCompanyId && !isSuperAdmin)
-          ? `WHERE (m.companyId = '${tenantCompanyId.replace(/'/g, "''")}' OR m.companyId IS NULL)`
+          ? `WHERE m.companyId = '${tenantCompanyId.replace(/'/g, "''")}'`
           : '';
         const activeFilter = includeInactive
           ? ''
@@ -4064,7 +4162,7 @@ export async function getManufacturers(req, res, next) {
             companyId: m.companyId || null,
             active: m.active !== false && m.active !== 0
           }));
-          return res.json({ success: true, manufacturers: list });
+          return res.json({ success: true, manufacturers: filterListByMasterScope(list, req, 'manufacturers') });
         }
       } catch (dbErr) {
         console.warn('DB getManufacturers query skipped:', dbErr.message);
@@ -4073,12 +4171,12 @@ export async function getManufacturers(req, res, next) {
 
     let list = inMemoryManufacturers;
     if (tenantCompanyId && !isSuperAdmin) {
-      list = list.filter(m => !m.companyId || m.companyId === tenantCompanyId);
+      list = list.filter(m => m.companyId === tenantCompanyId);
     }
     if (!includeInactive) {
       list = list.filter(m => m.active !== false);
     }
-    res.json({ success: true, manufacturers: list });
+    res.json({ success: true, manufacturers: filterListByMasterScope(list, req, 'manufacturers') });
   } catch (err) { next(err); }
 }
 
@@ -4360,11 +4458,24 @@ export async function getModels(req, res, next) {
     if (req.query.categoryId) where.categoryId = req.query.categoryId;
     if (req.query.manufacturerId) where.manufacturerId = req.query.manufacturerId;
 
-    const models = await prisma.assetModel.findMany({
+    let models = await prisma.assetModel.findMany({
       where,
-      include: { manufacturer: true, category: true },
+      include: { manufacturer: true, category: { include: { assetSubGroup: true } } },
       orderBy: { name: 'asc' }
     });
+    const masterScope = getScopedMasterFilters(req);
+    if (masterScope.isRestricted && masterScope.hasTaxScope) {
+      models = models.filter(m => {
+        const catId = m.categoryId || m.category?.id;
+        const subId = m.category?.assetSubGroupId;
+        const grpId = m.category?.assetSubGroup?.assetGroupId;
+        return (
+          (catId && masterScope.categoryIds.includes(catId)) ||
+          (subId && masterScope.allowAllCategoriesForSubGroupIds.includes(subId)) ||
+          (grpId && masterScope.allowAllSubGroupsForGroupIds.includes(grpId))
+        );
+      });
+    }
     res.json({ success: true, models });
   } catch (err) {
     // Fallback models when offline
@@ -4421,6 +4532,14 @@ export async function getDepartments(req, res, next) {
       where.companyId = tenantCompanyId;
     } else if (req.query.companyId) {
       where.companyId = req.query.companyId;
+    }
+    const masterScope = getScopedMasterFilters(req);
+    if (masterScope.isRestricted) {
+      if (!masterScope.hasOrgScope) {
+        where.id = '__no_data_access__';
+      } else if (masterScope.allowAllDeptsForCompIds.length === 0) {
+        where.id = { in: masterScope.departmentIds.length > 0 ? masterScope.departmentIds : ['__no_data_access__'] };
+      }
     }
     let departments;
     try {
@@ -4782,6 +4901,19 @@ export async function getCostCenters(req, res, next) {
     if (req.query.departmentId) {
       where.departmentId = req.query.departmentId;
     }
+    const masterScope = getScopedMasterFilters(req);
+    if (masterScope.isRestricted) {
+      if (!masterScope.hasOrgScope) {
+        where.id = '__no_data_access__';
+      } else if (masterScope.allowAllDeptsForCompIds.length === 0) {
+        const orSec = [];
+        if (masterScope.sectionIds.length > 0) orSec.push({ id: { in: masterScope.sectionIds } });
+        if (masterScope.allowAllSectionsForDeptIds.length > 0) orSec.push({ departmentId: { in: masterScope.allowAllSectionsForDeptIds } });
+        if (orSec.length === 1) Object.assign(where, orSec[0]);
+        else if (orSec.length > 1) where.AND = [...(where.AND || []), { OR: orSec }];
+        else where.id = '__no_data_access__';
+      }
+    }
     let costCenters;
     try {
       costCenters = await prisma.section.findMany({
@@ -5027,6 +5159,22 @@ export async function getEmployees(req, res, next) {
     if (tenantCompanyId) {
       where.companyId = tenantCompanyId;
     }
+    const masterScope = getScopedMasterFilters(req);
+    if (masterScope.isRestricted && masterScope.hasOrgScope && masterScope.allowAllDeptsForCompIds.length === 0) {
+      const orEmp = [];
+      if (masterScope.allowAllSectionsForDeptIds.length > 0) {
+        orEmp.push({ departmentId: { in: masterScope.allowAllSectionsForDeptIds } });
+      }
+      if (masterScope.sectionIds.length > 0) {
+        orEmp.push({ costCenterId: { in: masterScope.sectionIds } });
+      }
+      if (orEmp.length === 0 && masterScope.departmentIds.length > 0) {
+        orEmp.push({ departmentId: { in: masterScope.departmentIds } });
+      }
+      if (orEmp.length === 1) Object.assign(where, orEmp[0]);
+      else if (orEmp.length > 1) where.AND = [...(where.AND || []), { OR: orEmp }];
+      else where.id = '__no_data_access__';
+    }
     if (isDbConnected()) {
       try {
         const employees = await prisma.employee.findMany({
@@ -5054,7 +5202,8 @@ export async function getEmployees(req, res, next) {
             active: e.active,
             status: e.active ? 'Active' : 'Inactive'
           }));
-          return res.json({ success: true, employees: mapped, custodians: mapped });
+          const scopedCustodians = filterListByMasterScope(mapped, req, 'custodians');
+          return res.json({ success: true, employees: scopedCustodians, custodians: scopedCustodians });
         }
       } catch (dbErr) {
         console.warn('DB get employees skipped:', dbErr.message);
@@ -6666,7 +6815,7 @@ export async function getItemMasters(req, res, next) {
     if (isDbConnected()) {
       try {
         const tenantFilter = (tenantCompanyId && !isSuperAdmin) 
-          ? `(companyId = '${tenantCompanyId.replace(/'/g, "''")}' OR companyId IS NULL)` 
+          ? `companyId = '${tenantCompanyId.replace(/'/g, "''")}'` 
           : '1=1';
         const activeFilter = includeInactive ? '' : 'AND active = 1';
         const query = `SELECT * FROM item_masters WHERE ${tenantFilter} ${activeFilter} ORDER BY itemCode ASC`;
@@ -6678,6 +6827,7 @@ export async function getItemMasters(req, res, next) {
             itemName: r.itemName,
             supplierBarcode: r.supplierBarcode || '',
             description: r.description || '',
+            companyId: r.companyId || null,
             assetGroupId: r.assetGroupId || '',
             assetGroupName: r.assetGroupName || '',
             assetSubGroupId: r.assetSubGroupId || '',
@@ -6699,7 +6849,7 @@ export async function getItemMasters(req, res, next) {
             updatedAt: r.updatedAt
           }));
 
-          const fileRecords = readItemMastersFromFile().filter(i => !tenantCompanyId || !i.companyId || i.companyId === tenantCompanyId);
+          const fileRecords = readItemMastersFromFile().filter(i => !tenantCompanyId || i.companyId === tenantCompanyId);
           const dbIds = new Set(list.map(i => i.id));
           const dbCodes = new Set(list.map(i => (i.itemCode || '').toUpperCase()));
           for (const fi of fileRecords) {
@@ -6707,7 +6857,7 @@ export async function getItemMasters(req, res, next) {
               list.push(fi);
             }
           }
-          return res.json({ success: true, items: list });
+          return res.json({ success: true, items: filterListByMasterScope(list, req, 'item-master') });
         } else if (isDbConnected()) {
           // If DB table is empty, auto-sync file records into database
           const fileRecords = readItemMastersFromFile();
@@ -6764,7 +6914,7 @@ export async function getItemMasters(req, res, next) {
     if (!includeInactive) {
       list = list.filter(i => i.active !== false);
     }
-    res.json({ success: true, items: list });
+    res.json({ success: true, items: filterListByMasterScope(list, req, 'item-master') });
   } catch (err) { next(err); }
 }
 
@@ -7404,7 +7554,7 @@ export async function getUoms(req, res, next) {
             companyId: r.companyId || '',
             active: Boolean(r.active)
           }));
-          return res.json({ success: true, uoms: list });
+          return res.json({ success: true, uoms: filterListByMasterScope(list, req, 'uom') });
         }
       } catch (dbErr) {
         console.warn('DB getUoms query skipped, using persistent store:', dbErr.message);
@@ -7414,7 +7564,7 @@ export async function getUoms(req, res, next) {
     if (tenantCompanyId) {
       list = list.filter(u => u.companyId === tenantCompanyId);
     }
-    res.json({ success: true, uoms: list });
+    res.json({ success: true, uoms: filterListByMasterScope(list, req, 'uom') });
   } catch (err) { next(err); }
 }
 
@@ -7642,7 +7792,7 @@ export async function getDisposalStatuses(req, res, next) {
             companyId: r.companyId || '',
             active: Boolean(r.active)
           }));
-          return res.json({ success: true, disposalStatuses: list });
+          return res.json({ success: true, disposalStatuses: filterListByMasterScope(list, req, 'disposal-statuses') });
         }
       } catch (dbErr) {
         console.warn('DB getDisposalStatuses skipped, using persistent store:', dbErr.message);
@@ -7655,7 +7805,7 @@ export async function getDisposalStatuses(req, res, next) {
     if (!includeInactive) {
       list = list.filter(s => s.active !== false);
     }
-    res.json({ success: true, disposalStatuses: list });
+    res.json({ success: true, disposalStatuses: filterListByMasterScope(list, req, 'disposal-statuses') });
   } catch (err) { next(err); }
 }
 
@@ -7868,7 +8018,7 @@ export async function getBrands(req, res, next) {
     if (isDbConnected()) {
       try {
         const tenantFilter = (tenantCompanyId && !isSuperAdmin)
-          ? `(b.companyId = '${tenantCompanyId.replace(/'/g, "''")}' OR b.companyId IS NULL)`
+          ? `b.companyId = '${tenantCompanyId.replace(/'/g, "''")}'`
           : '1=1';
         const activeFilter = includeInactive
           ? ''
@@ -7901,7 +8051,7 @@ export async function getBrands(req, res, next) {
               status: effectiveActive ? 'Active' : 'Inactive'
             };
           });
-          return res.json({ success: true, brands: list });
+          return res.json({ success: true, brands: filterListByMasterScope(list, req, 'brands') });
         }
       } catch (dbErr) {
         console.warn('DB getBrands query skipped:', dbErr.message);
@@ -7910,12 +8060,12 @@ export async function getBrands(req, res, next) {
 
     let list = inMemoryBrands;
     if (tenantCompanyId && !isSuperAdmin) {
-      list = list.filter(b => !b.companyId || b.companyId === tenantCompanyId);
+      list = list.filter(b => b.companyId === tenantCompanyId);
     }
     if (!includeInactive) {
       list = list.filter(b => b.active !== false);
     }
-    res.json({ success: true, brands: list });
+    res.json({ success: true, brands: filterListByMasterScope(list, req, 'brands') });
   } catch (err) { next(err); }
 }
 
@@ -8579,7 +8729,7 @@ export async function getLocationLevels(req, res, next) {
             createdAt: r.createdAt,
             updatedAt: r.updatedAt
           }));
-          return res.json({ success: true, locationLevels: list, level });
+          return res.json({ success: true, locationLevels: filterListByMasterScope(list, req, `location-level-${level}`), level });
         }
       } catch (dbErr) {
         console.warn(`DB query on ${tableName} fallback:`, dbErr.message);
@@ -8592,7 +8742,7 @@ export async function getLocationLevels(req, res, next) {
     if (req.query.includeInactive === 'false') {
       list = list.filter(item => item.active !== false && item.status !== 'Inactive');
     }
-    res.json({ success: true, locationLevels: list, level });
+    res.json({ success: true, locationLevels: filterListByMasterScope(list, req, `location-level-${level}`), level });
   } catch (err) { next(err); }
 }
 
@@ -8898,7 +9048,7 @@ export async function getAssetConditions(req, res, next) {
             companyId: r.companyId || '',
             active: Boolean(r.active)
           }));
-          return res.json({ success: true, assetConditions: list });
+          return res.json({ success: true, assetConditions: filterListByMasterScope(list, req, 'conditions') });
         }
       } catch (dbErr) {
         console.warn('DB getAssetConditions skipped, using persistent store:', dbErr.message);
@@ -8911,7 +9061,7 @@ export async function getAssetConditions(req, res, next) {
     if (!includeInactive) {
       list = list.filter(s => s.active !== false);
     }
-    res.json({ success: true, assetConditions: list });
+    res.json({ success: true, assetConditions: filterListByMasterScope(list, req, 'conditions') });
   } catch (err) { next(err); }
 }
 
@@ -9125,7 +9275,8 @@ export async function getSuppliers(req, res, next) {
           }));
           inMemorySuppliers = list;
           writeSuppliersToFile(list);
-          return res.json({ success: true, suppliers: list, vendors: list });
+          const scopedList = filterListByMasterScope(list, req, 'suppliers');
+          return res.json({ success: true, suppliers: scopedList, vendors: scopedList });
         }
       } catch (dbErr) {
         console.warn('DB getSuppliers skipped, using persistent store:', dbErr.message);
@@ -9133,9 +9284,10 @@ export async function getSuppliers(req, res, next) {
     }
 
     const filteredMem = inMemorySuppliers.filter(s => !tenantCompanyId || s.companyId === tenantCompanyId);
-    const list = includeInactive
+    const activeList = includeInactive
       ? filteredMem
       : filteredMem.filter(s => s.active !== false && s.status !== 'INACTIVE');
+    const list = filterListByMasterScope(activeList, req, 'suppliers');
 
     res.json({ success: true, suppliers: list, vendors: list });
   } catch (err) { next(err); }

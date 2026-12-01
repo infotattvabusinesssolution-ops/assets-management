@@ -8,6 +8,7 @@ import { getPolicyForCompany, validatePasswordAgainstPolicy, generateCompliantPa
 import { validateCanAddUser } from '../admin/license.service.js';
 import { sendPasswordResetEmail, sendNewUserWelcomeEmail } from '../../config/mailer.js';
 import { getEffectiveDataRightsForUser } from '../admin/dataRights.service.js';
+import { getStoredRolePermissions } from '../admin/adminOrg.controller.js';
 
 // In-memory token store for password recovery requests
 export const passwordResetTokens = new Map();
@@ -22,6 +23,11 @@ export function formatUserRole(role) {
     } catch (_) {
       permissions = {};
     }
+  }
+  const isEmptyObj = !permissions || (typeof permissions === 'object' && !Array.isArray(permissions) && Object.keys(permissions).length === 0) || (Array.isArray(permissions) && permissions.length === 0);
+  if (isEmptyObj) {
+    const backedUp = getStoredRolePermissions(role.id, role.code);
+    if (backedUp) permissions = backedUp;
   }
   return {
     ...role,

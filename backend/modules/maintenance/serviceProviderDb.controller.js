@@ -1,7 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import prisma from '../../config/prisma.js';
+import { getScopedMasterFilters } from '../admin/dataRights.service.js';
 
-const scope = req => req.dataScopeFilter?.companyId ? { companyId: req.dataScopeFilter.companyId } : {};
+const getTenantCompId = req => req.tenantCompanyId || req.user?.companyId || req.dataScopeFilter?.companyId || null;
+const scope = req => {
+  const companyId = getTenantCompId(req);
+  return companyId ? { companyId } : {};
+};
 const actor = req => req.user?.fullName || req.user?.username || 'System User';
 const trim = value => String(value ?? '').trim();
 const include = { categories: true, contacts: true, addresses: true, services: true, certifications: true, documents: true, notes: { orderBy: { createdAt: 'desc' } } };
@@ -72,6 +77,11 @@ function child(section, body, req) {
 export async function getServiceProviders(req, res, next) {
   try {
     const where = { ...scope(req) };
+    const masterScope = getScopedMasterFilters(req);
+    if (masterScope.isRestricted && masterScope.masterScopes && Array.isArray(masterScope.masterScopes.suppliers)) {
+      const allowedIds = masterScope.masterScopes.suppliers;
+      where.id = { in: allowedIds.length > 0 ? allowedIds : ['__no_data_access__'] };
+    }
     if (req.query.search) where.OR = [{ providerName: { contains: String(req.query.search) } }, { providerCode: { contains: String(req.query.search) } }];
     if (req.query.type && req.query.type !== 'ALL') where.providerType = String(req.query.type);
     if (req.query.status && req.query.status !== 'ALL') {
@@ -109,6 +119,12 @@ export async function getServiceProviderById(req, res, next) {
   try {
     const provider = await find(req);
     if (!provider) return fail(res, 'Provider not found.', 404);
+    const masterScope = getScopedMasterFilters(req);
+    if (masterScope.isRestricted && masterScope.masterScopes && Array.isArray(masterScope.masterScopes.suppliers)) {
+      if (!masterScope.masterScopes.suppliers.includes(provider.id)) {
+        return fail(res, 'Provider not found.', 404);
+      }
+    }
     const [contracts, serviceHistory] = await Promise.all([
       prisma.contract.findMany({ where: { providerName: provider.providerName }, orderBy: { endDate: 'desc' }, include: { coveredAssets: { include: { asset: { select: { id: true, assetId: true, description: true } } } } } }),
       prisma.maintenanceWorkOrder.findMany({ where: { asset: { is: req.dataScopeFilter || {} }, OR: [{ vendorId: provider.id }, { vendorName: provider.providerName }] }, include: { asset: { select: { assetId: true, description: true, category: { select: { name: true } }, site: { select: { name: true } } } }, assignedTechnician: { select: { fullName: true } } }, orderBy: { createdAt: 'desc' } })

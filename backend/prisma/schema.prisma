@@ -683,7 +683,7 @@ model Role {
   code          String   @unique
   companyId     String?
   description   String?
-  permissions   String?
+  permissions   String?  @db.NVarChar(Max)
   isSystem      Boolean  @default(false)
   active        Boolean  @default(true)
   createdAt     DateTime @default(now())

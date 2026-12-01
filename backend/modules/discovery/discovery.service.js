@@ -1,6 +1,7 @@
 import prisma from '../../config/prisma.js';
 import { isSqlServerConnected } from '../../config/db.js';
 import { DiscoveryEngine, validateLocalRange } from './discoveryEngine.js';
+import { matchesUserDataRights } from '../admin/dataRights.service.js';
 
 const requireDb = () => {
   if (!isSqlServerConnected) throw new Error('Database is unavailable.');
@@ -13,9 +14,22 @@ const parse = (value) => {
 const observationInclude = {
   matches: {
     orderBy: { updatedAt: 'desc' },
-    include: { matchedAsset: { include: { site: true, department: true, model: true, manufacturer: true } } }
+    include: { matchedAsset: { include: { site: true, department: true, model: true, manufacturer: true, category: { include: { assetSubGroup: true } } } } }
   }
 };
+
+function isObservationAllowed(observation, scope = {}) {
+  const { tenantCompanyId = null, userDataRights = null } = scope;
+  const asset = observation.matches?.[0]?.matchedAsset || null;
+  if (asset) {
+    return matchesUserDataRights(asset, userDataRights, tenantCompanyId);
+  }
+  const metadata = parse(observation.rawCollectorPayload);
+  if (tenantCompanyId && metadata.companyId && metadata.companyId !== tenantCompanyId) {
+    return false;
+  }
+  return true;
+}
 
 const mapDevice = (observation) => {
   const metadata = parse(observation.rawCollectorPayload);
@@ -86,10 +100,10 @@ async function readSnapshots(entityType) {
 }
 
 export class DiscoveryService {
-  static async getKpis() {
+  static async getKpis(scope = {}) {
     requireDb();
     const rows = await prisma.discoveryObservation.findMany({ include: observationInclude });
-    const devices = rows.map(mapDevice);
+    const devices = rows.filter(r => isObservationAllowed(r, scope)).map(mapDevice);
     const totalDevices = devices.length;
     const matchedCount = devices.filter(d => d.assetStatus === 'Matched').length;
     const newCount = devices.filter(d => d.assetStatus === 'New').length;
@@ -102,12 +116,12 @@ export class DiscoveryService {
     };
   }
 
-  static async getDiscoveredDevices(query = {}) {
+  static async getDiscoveredDevices(query = {}, scope = {}) {
     requireDb();
     const observations = await prisma.discoveryObservation.findMany({
       include: observationInclude, orderBy: { lastSeen: 'desc' }
     });
-    let devices = observations.map(mapDevice);
+    let devices = observations.filter(r => isObservationAllowed(r, scope)).map(mapDevice);
     const contains = (value, needle) => String(value || '').toLowerCase().includes(String(needle).toLowerCase());
     if (query.search) devices = devices.filter(d =>
       ['ipAddress', 'hostname', 'macAddress', 'serialNumber', 'manufacturer', 'model'].some(field => contains(d[field], query.search)));

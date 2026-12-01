@@ -9,7 +9,10 @@ export function getScannerNetworks(req, res) {
 
 export async function getDiscoveryKpis(req, res, next) {
   try {
-    const kpis = await DiscoveryService.getKpis();
+    const kpis = await DiscoveryService.getKpis({
+      tenantCompanyId: req.tenantCompanyId || req.user?.companyId || null,
+      userDataRights: req.userDataRights || null
+    });
     res.json({ success: true, ...kpis });
   } catch (err) { next(err); }
 }
@@ -19,7 +22,10 @@ export async function getDiscoveredDevices(req, res, next) {
     if (typeof res.setHeader === 'function') {
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     }
-    const result = await DiscoveryService.getDiscoveredDevices(req.query);
+    const result = await DiscoveryService.getDiscoveredDevices(req.query, {
+      tenantCompanyId: req.tenantCompanyId || req.user?.companyId || null,
+      userDataRights: req.userDataRights || null
+    });
     res.json({ success: true, ...result });
   } catch (err) { next(err); }
 }

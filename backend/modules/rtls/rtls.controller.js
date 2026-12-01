@@ -137,9 +137,13 @@ export async function ingestHeartbeat(req, res, next) {
 export async function getAssetLocation(req, res, next) {
   try {
     const { assetId } = req.params;
+    const scopeFilter = req.dataScopeFilter || {};
 
-    const location = await prisma.rtlsAssetLocation.findUnique({
-      where: { assetId },
+    const location = await prisma.rtlsAssetLocation.findFirst({
+      where: {
+        assetId,
+        ...(Object.keys(scopeFilter).length > 0 ? { asset: scopeFilter } : {})
+      },
       include: {
         asset: true,
         reader: true,
@@ -158,9 +162,13 @@ export async function getAssetLocation(req, res, next) {
 export async function getAssetMovements(req, res, next) {
   try {
     const { assetId } = req.params;
+    const scopeFilter = req.dataScopeFilter || {};
 
     const movements = await prisma.rtlsMovement.findMany({
-      where: { assetId },
+      where: {
+        assetId,
+        ...(Object.keys(scopeFilter).length > 0 ? { asset: scopeFilter } : {})
+      },
       orderBy: { detectedAt: 'desc' },
       take: 50,
       include: {

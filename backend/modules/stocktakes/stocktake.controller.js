@@ -69,11 +69,13 @@ export async function createCampaign(req, res, next) {
             }
           });
 
+          const scopeFilter = req.dataScopeFilter || {};
           const whereClause = {
+            ...scopeFilter,
             active: true,
             lifecycleStatus: { notIn: ['DISPOSED', 'RETIRED'] }
           };
-          if (companyId) whereClause.companyId = companyId;
+          if (companyId && !whereClause.companyId && !whereClause.AND && !whereClause.OR) whereClause.companyId = companyId;
           if (siteId) whereClause.siteId = siteId;
           if (scope.buildingId) whereClause.buildingId = scope.buildingId;
           if (scope.categoryId) whereClause.categoryId = scope.categoryId;
@@ -147,18 +149,38 @@ export async function getCampaignDetails(req, res, next) {
       const campaign = await prisma.stocktakeCampaign?.findUnique({ where: { id } });
 
       if (campaign) {
+        const scopeFilter = req.dataScopeFilter || {};
+        const hasScope = Object.keys(scopeFilter).length > 0;
+        let allowedAssetIds = null;
+        if (hasScope) {
+          const scopedAssets = await prisma.asset.findMany({
+            where: scopeFilter,
+            select: { id: true }
+          }).catch(() => []);
+          allowedAssetIds = scopedAssets.map(a => a.id);
+        }
+
         const [rawExpectedAssets, rawObservations, rawExceptions] = await Promise.all([
           prisma.stocktakeExpectedAsset.findMany({
-            where: { campaignId: id },
+            where: {
+              campaignId: id,
+              ...(allowedAssetIds ? { assetId: { in: allowedAssetIds } } : {})
+            },
             take: 300
           }),
           prisma.stocktakeObservation.findMany({
-            where: { campaignId: id },
+            where: {
+              campaignId: id,
+              ...(allowedAssetIds ? { assetId: { in: allowedAssetIds } } : {})
+            },
             include: { observedCustodian: true },
             orderBy: { timestamp: 'desc' }
           }),
           prisma.stocktakeException.findMany({
-            where: { campaignId: id },
+            where: {
+              campaignId: id,
+              ...(allowedAssetIds ? { assetId: { in: allowedAssetIds } } : {})
+            },
             orderBy: { createdAt: 'desc' }
           })
         ]);
@@ -260,19 +282,25 @@ export async function recordObservation(req, res, next) {
     const userId = req.user?.id || req.user?._id;
 
     try {
+      const scopeFilter = req.dataScopeFilter || {};
       let asset = null;
       if (tagNumber) {
         asset = await prisma.asset?.findFirst({
           where: {
-            OR: [
-              { tagNumber },
-              { assetId: tagNumber },
-              { rfidEpc: tagNumber }
+            AND: [
+              {
+                OR: [
+                  { tagNumber },
+                  { assetId: tagNumber },
+                  { rfidEpc: tagNumber }
+                ]
+              },
+              scopeFilter
             ]
           }
         });
       } else if (serialNumber) {
-        asset = await prisma.asset?.findFirst({ where: { serialNumber } });
+        asset = await prisma.asset?.findFirst({ where: { serialNumber, ...scopeFilter } });
       }
 
       if (asset) {
