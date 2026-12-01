@@ -24,7 +24,7 @@ try {
 } catch (_) {}
 
 function saveRolePermsToStore(roleId, roleCode, perms) {
-  if (!perms || (typeof perms === 'object' && !Array.isArray(perms) && Object.keys(perms).length === 0)) return;
+  if (!perms || typeof perms !== 'object') return;
   try {
     if (roleId) rolePermsStore[roleId] = perms;
     if (roleCode) rolePermsStore[roleCode] = perms;
@@ -960,6 +960,37 @@ export async function getAdminRoles(req, res) {
   }
 }
 
+const FULL_ROLE_MODULE_ACTIONS = {
+  dashboard: ['View', 'Export'],
+  assets: ['View', 'Create', 'Edit', 'Delete', 'Approve', 'Export', 'Import'],
+  receiving: ['View', 'Receive', 'Tag', 'Print', 'Export', 'Approve'],
+  tracking: ['View', 'Locate', 'Configure Geofence', 'Export'],
+  discovery: ['View', 'Scan', 'Import', 'Configure'],
+  movements: ['View', 'Create', 'Assign', 'Transfer', 'Approve', 'Export'],
+  stocktakes: ['View', 'Create Audit', 'Scan Tags', 'Reconcile', 'Approve', 'Export'],
+  maintenance: ['View', 'Create', 'Edit', 'Assign', 'Close', 'Approve', 'Export'],
+  disposal: ['View', 'Initiate Disposal', 'Approve Disposal', 'Execute', 'Export'],
+  reports: ['View', 'Generate', 'Export', 'Schedule'],
+  'master-data': ['View', 'Create', 'Edit', 'Delete', 'Duplicate', 'Activate/Deactivate', 'Import', 'Export'],
+  administration: ['View', 'Create', 'Edit', 'Delete', 'Administer', 'Export']
+};
+
+const FULL_MASTER_DEFAULT_ACTIONS = ['View', 'Create', 'Edit', 'Delete', 'Duplicate', 'Activate/Deactivate', 'Import', 'Export'];
+const FULL_MASTER_KEYS = [
+  'item-master', 'asset-groups', 'sub-groups', 'categories', 'subcategories',
+  'custodians', 'locations', 'location-levels', 'departments', 'cost-centers',
+  'suppliers', 'manufacturers', 'brands', 'uom', 'status-codes',
+  'disposal-statuses', 'conditions'
+];
+
+function buildDefaultFullRolePermissions() {
+  const perms = {};
+  Object.entries(FULL_ROLE_MODULE_ACTIONS).forEach(([k, acts]) => { perms[k] = [...acts]; });
+  FULL_MASTER_KEYS.forEach(k => { perms[`master_data_${k}`] = [...FULL_MASTER_DEFAULT_ACTIONS]; });
+  perms.master_data_depreciation = ['View', 'Create', 'Edit', 'Delete', 'Duplicate', 'Activate/Deactivate', 'Export'];
+  return perms;
+}
+
 export async function createAdminRole(req, res) {
   try {
     const data = req.body;
@@ -1003,9 +1034,13 @@ export async function createAdminRole(req, res) {
     }
     generatedCode = uniqueCode;
 
-    const permissionsString = typeof data.permissions === 'object'
-      ? JSON.stringify(data.permissions)
-      : (data.permissions || JSON.stringify({}));
+    const initialPermissions = data.permissions !== undefined
+      ? data.permissions
+      : buildDefaultFullRolePermissions();
+
+    const permissionsString = typeof initialPermissions === 'object'
+      ? JSON.stringify(initialPermissions)
+      : String(initialPermissions);
 
     const isActive = data.status ? data.status === 'Active' : (data.active !== undefined ? Boolean(data.active) : true);
 
@@ -1051,10 +1086,10 @@ export async function createAdminRole(req, res) {
       dateCreated: new Date(createdDbRole.createdAt).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }),
       createdBy: req.user?.name || 'Administrator',
       isSystem: false,
-      permissions: data.permissions || {}
+      permissions: initialPermissions
     };
 
-    saveRolePermsToStore(createdDbRole.id, createdDbRole.code, data.permissions || {});
+    saveRolePermsToStore(createdDbRole.id, createdDbRole.code, initialPermissions);
     memoryRoles.unshift(mappedRole);
 
     return res.status(201).json({
