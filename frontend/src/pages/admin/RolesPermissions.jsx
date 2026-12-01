@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { api } from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
 import {
@@ -27,7 +28,8 @@ import {
   ArrowUpDown,
   FileSpreadsheet,
   CheckSquare,
-  RefreshCw
+  RefreshCw,
+  FolderTree
 } from 'lucide-react';
 import clsx from 'clsx';
 import { DeleteConfirmModal } from '../../components/common/DeleteConfirmModal';
@@ -236,6 +238,7 @@ const INITIAL_ROLES = [
 ];
 
 export function RolesPermissions() {
+  const navigate = useNavigate();
   const { user } = useAuth();
   const cachedRolesStorageKey = user?.companyId ? `fams_cached_roles_list_${user.companyId}` : 'fams_cached_roles_list';
   const savedPermsStorageKey = user?.companyId ? `fams_saved_role_permissions_${user.companyId}` : 'fams_saved_role_permissions';

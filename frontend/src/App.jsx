@@ -62,6 +62,7 @@ import { AuditLogsConsole } from './pages/admin/AuditLogsConsole';
 import { EmailNotifications } from './pages/admin/EmailNotifications';
 import { BackupScheduler } from './pages/admin/BackupScheduler';
 import { UserManagement } from './pages/admin/UserManagement';
+import { DataRightsManagement } from './pages/admin/DataRightsManagement';
 import { RolesPermissions } from './pages/admin/RolesPermissions';
 import { CompanyOrganization } from './pages/admin/CompanyOrganization';
 import { SystemConfiguration } from './pages/admin/SystemConfiguration';
@@ -210,6 +211,8 @@ export function App() {
                 <Route path="admin/backup-scheduler" element={<RoleRoute allowedRoles={['SYS_ADMIN']}><BackupScheduler /></RoleRoute>} />
                 <Route path="backup-scheduler" element={<RoleRoute allowedRoles={['SYS_ADMIN']}><BackupScheduler /></RoleRoute>} />
                 <Route path="admin/users" element={<RoleRoute allowedRoles={['SYS_ADMIN']}><UserManagement /></RoleRoute>} />
+                <Route path="admin/data-rights" element={<RoleRoute allowedRoles={['SYS_ADMIN']}><DataRightsManagement /></RoleRoute>} />
+                <Route path="data-rights" element={<RoleRoute allowedRoles={['SYS_ADMIN']}><DataRightsManagement /></RoleRoute>} />
                 <Route path="admin/roles" element={<RoleRoute allowedRoles={['SYS_ADMIN']}><RolesPermissions /></RoleRoute>} />
                 <Route path="admin/roles-permissions" element={<RoleRoute allowedRoles={['SYS_ADMIN']}><RolesPermissions /></RoleRoute>} />
                 <Route path="admin/organization" element={<Navigate to="/admin/master-data" replace />} />

@@ -38,7 +38,8 @@ import {
   Copy,
   RefreshCw,
   KeyRound,
-  ShieldAlert
+  ShieldAlert,
+  FolderTree
 } from 'lucide-react';
 import { DeleteConfirmModal } from '../../components/common/DeleteConfirmModal';
 import { StatusConfirmModal } from '../../components/common/StatusConfirmModal';
@@ -583,8 +584,10 @@ export function UserManagement() {
           role: advancedFilters.role,
           department: advancedFilters.department,
           location: advancedFilters.location,
-          company: advancedFilters.company,
-          companyId: user?.companyId || undefined,
+          company: (advancedFilters.company && advancedFilters.company !== 'All Companies')
+            ? advancedFilters.company
+            : (user?.company?.name || undefined),
+          companyId: user?.companyId || user?.company?.id || undefined,
           accountStatus: advancedFilters.accountStatus,
           mfaEnabled: advancedFilters.mfaEnabled
         }
@@ -593,6 +596,12 @@ export function UserManagement() {
       if (data && data.success && Array.isArray(data.users)) {
         const serverUsers = data.users;
         let allUsers = [...serverUsers];
+
+        // Multi-tenant company boundary: ensure non-superadmins only view users in their company
+        const currentCompName = user?.company?.name || (typeof user?.company === 'string' ? user?.company : null);
+        if (currentCompName && user?.role?.code !== 'SUPER_ADMIN') {
+          allUsers = allUsers.filter(u => !u.company || u.company === currentCompName);
+        }
 
         if (searchQuery.trim()) {
           const q = searchQuery.toLowerCase();
@@ -651,6 +660,11 @@ export function UserManagement() {
 
     if (advancedFilters.company && advancedFilters.company !== 'All Companies') {
       filtered = filtered.filter((u) => u.company === advancedFilters.company);
+    } else {
+      const currentCompName = user?.company?.name || (typeof user?.company === 'string' ? user?.company : null);
+      if (currentCompName && user?.role?.code !== 'SUPER_ADMIN') {
+        filtered = filtered.filter((u) => !u.company || u.company === currentCompName);
+      }
     }
 
     if (advancedFilters.accountStatus && advancedFilters.accountStatus !== 'All') {

@@ -100,6 +100,9 @@ export const MOCK_ROLES_DATA = {
 function normalizeUserProfile(userObj) {
   if (!userObj) return null;
   const clone = { ...userObj };
+  if (!clone.companyId && clone.company && typeof clone.company === 'object') {
+    clone.companyId = clone.company.id || null;
+  }
   if (clone.role) {
     let perms = clone.role.permissions;
     if (typeof perms === 'string') {

@@ -214,6 +214,7 @@ const NAV_STRUCTURE = [
     subItems: [
       { name: 'Workflow Configuration', path: '/admin/workflows' },
       { name: 'User Management', path: '/admin/users' },
+      { name: 'Data Rights', path: '/admin/data-rights' },
       { name: 'Roles & Permissions', path: '/admin/roles' },
       { name: 'System Configuration', path: '/admin/system-config' },
       { name: 'Code Prefix Settings', path: '/admin/master-data?tab=code-prefixes' },
@@ -382,9 +383,9 @@ export function Sidebar({ collapsed, setCollapsed }) {
     }
 
     const filteredSubs = item.subItems.filter(sub => {
-      // Strictly reserve 'User Management' and 'Roles & Permissions' for SYS_ADMIN only
+      // Strictly reserve 'User Management', 'Data Rights', and 'Roles & Permissions' for SYS_ADMIN only
       const subLower = sub.name.toLowerCase();
-      if (subLower.includes('roles & permissions') || subLower.includes('user management')) {
+      if (subLower.includes('roles & permissions') || subLower.includes('user management') || subLower.includes('data rights')) {
         return userRoleCode === 'SYS_ADMIN';
       }
 

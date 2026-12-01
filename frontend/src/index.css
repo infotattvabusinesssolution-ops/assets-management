@@ -39,7 +39,7 @@
   }
 
   /* Universal Read-Only & Disabled Input Enforcement Across the Whole Website */
-  input:read-only,
+  input:read-only:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not([type="file"]):not([type="button"]):not([type="submit"]):not([type="reset"]),
   textarea:read-only,
   input[readonly],
   textarea[readonly],
@@ -58,6 +58,11 @@
     box-shadow: none !important;
   }
 
+  input[type="checkbox"]:not(:disabled),
+  input[type="radio"]:not(:disabled) {
+    cursor: pointer;
+  }
+
   input:read-only::placeholder,
   textarea:read-only::placeholder,
   input[readonly]::placeholder,
@@ -69,7 +74,7 @@
   }
 
   /* Prevent purple focus halo on read-only / disabled inputs */
-  input:read-only:focus,
+  input:read-only:not([type="checkbox"]):not([type="radio"]):focus,
   textarea:read-only:focus,
   input[readonly]:focus,
   textarea[readonly]:focus,
