@@ -959,16 +959,34 @@ export async function getHierarchyData({ tenantCompanyId = null, isPlatformSuper
   };
 }
 
+let dataScopesColumnsWidened = false;
+async function ensureDataScopesColumnsMax() {
+  if (dataScopesColumnsWidened || !isSqlServerConnected) return;
+  try {
+    await prisma.$executeRawUnsafe(`
+      IF EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = 'data_scopes' AND COLUMN_NAME = 'companyIds' AND CHARACTER_MAXIMUM_LENGTH > 0)
+        ALTER TABLE data_scopes ALTER COLUMN companyIds NVARCHAR(MAX) NULL;
+      IF EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = 'data_scopes' AND COLUMN_NAME = 'siteIds' AND CHARACTER_MAXIMUM_LENGTH > 0)
+        ALTER TABLE data_scopes ALTER COLUMN siteIds NVARCHAR(MAX) NULL;
+      IF EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = 'data_scopes' AND COLUMN_NAME = 'departmentIds' AND CHARACTER_MAXIMUM_LENGTH > 0)
+        ALTER TABLE data_scopes ALTER COLUMN departmentIds NVARCHAR(MAX) NULL;
+      IF EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = 'data_scopes' AND COLUMN_NAME = 'costCenterIds' AND CHARACTER_MAXIMUM_LENGTH > 0)
+        ALTER TABLE data_scopes ALTER COLUMN costCenterIds NVARCHAR(MAX) NULL;
+    `);
+    dataScopesColumnsWidened = true;
+  } catch (_) {}
+}
+
 /**
- * Retrieve data rights assigned to a user or role
+ * Retrieve data rights assigned to a user or role.
+ * When SQL Server is connected, reads full DB payload as primary source of truth
+ * so live and local backends stay synced, falling back to data_rights_store.json
+ * if DB is offline or contains a legacy _fileStored stub.
  */
 export async function getDataRightsForTarget(targetType, targetId) {
   if (!targetType || !targetId) return null;
 
   const pool = targetType === 'user' ? inMemoryDataRights.users : inMemoryDataRights.roles;
-  if (pool && pool[targetId]) {
-    return normalizeRights(pool[targetId]);
-  }
 
   if (isSqlServerConnected) {
     try {
@@ -983,41 +1001,40 @@ export async function getDataRightsForTarget(targetType, targetId) {
           try {
             extra = ds.siteIds ? JSON.parse(ds.siteIds) : {};
           } catch (_) {}
-          if (extra._fileStored) {
-            return null;
+
+          if (!extra._fileStored) {
+            let companyIds = [];
+            let departmentIds = [];
+            let sectionIds = [];
+
+            try { companyIds = ds.companyIds ? JSON.parse(ds.companyIds) : []; } catch (_) { companyIds = ds.companyIds ? [ds.companyIds] : []; }
+            try { departmentIds = ds.departmentIds ? JSON.parse(ds.departmentIds) : []; } catch (_) { departmentIds = ds.departmentIds ? [ds.departmentIds] : []; }
+            try { sectionIds = ds.costCenterIds ? JSON.parse(ds.costCenterIds) : []; } catch (_) { sectionIds = ds.costCenterIds ? [ds.costCenterIds] : []; }
+
+            const rights = normalizeRights({
+              allAccess: Boolean(extra.allAccess),
+              scopes: Array.isArray(extra.scopes) ? extra.scopes : [],
+              taxonomyScopes: Array.isArray(extra.taxonomyScopes) ? extra.taxonomyScopes : [],
+              companyIds,
+              departmentIds,
+              sectionIds,
+              assetGroupIds: Array.isArray(extra.assetGroupIds) ? extra.assetGroupIds : [],
+              assetSubGroupIds: Array.isArray(extra.assetSubGroupIds) ? extra.assetSubGroupIds : [],
+              categoryIds: Array.isArray(extra.categoryIds) ? extra.categoryIds : [],
+              subCategoryIds: Array.isArray(extra.subCategoryIds) ? extra.subCategoryIds : [],
+              assetIds: Array.isArray(extra.assetIds) ? extra.assetIds : [],
+              assetRestricted: Boolean(extra.assetRestricted),
+              siteIds: Array.isArray(extra.siteIds) ? extra.siteIds : [],
+              siteRestricted: Boolean(extra.siteRestricted),
+              locationLevelIds: Array.isArray(extra.locationLevelIds) ? extra.locationLevelIds : [],
+              masterScopes: extra.masterScopes || null,
+              moduleScopes: extra.moduleScopes || null,
+              updatedAt: ds.updatedAt ? ds.updatedAt.toISOString() : new Date().toISOString()
+            });
+
+            inMemoryDataRights.users[targetId] = rights;
+            return rights;
           }
-
-          let companyIds = [];
-          let departmentIds = [];
-          let sectionIds = [];
-
-          try { companyIds = ds.companyIds ? JSON.parse(ds.companyIds) : []; } catch (_) { companyIds = ds.companyIds ? [ds.companyIds] : []; }
-          try { departmentIds = ds.departmentIds ? JSON.parse(ds.departmentIds) : []; } catch (_) { departmentIds = ds.departmentIds ? [ds.departmentIds] : []; }
-          try { sectionIds = ds.costCenterIds ? JSON.parse(ds.costCenterIds) : []; } catch (_) { sectionIds = ds.costCenterIds ? [ds.costCenterIds] : []; }
-
-          const rights = normalizeRights({
-            allAccess: Boolean(extra.allAccess),
-            scopes: Array.isArray(extra.scopes) ? extra.scopes : [],
-            taxonomyScopes: Array.isArray(extra.taxonomyScopes) ? extra.taxonomyScopes : [],
-            companyIds,
-            departmentIds,
-            sectionIds,
-            assetGroupIds: Array.isArray(extra.assetGroupIds) ? extra.assetGroupIds : [],
-            assetSubGroupIds: Array.isArray(extra.assetSubGroupIds) ? extra.assetSubGroupIds : [],
-            categoryIds: Array.isArray(extra.categoryIds) ? extra.categoryIds : [],
-            subCategoryIds: Array.isArray(extra.subCategoryIds) ? extra.subCategoryIds : [],
-            assetIds: Array.isArray(extra.assetIds) ? extra.assetIds : [],
-            assetRestricted: Boolean(extra.assetRestricted),
-            siteIds: Array.isArray(extra.siteIds) ? extra.siteIds : [],
-            siteRestricted: Boolean(extra.siteRestricted),
-            locationLevelIds: Array.isArray(extra.locationLevelIds) ? extra.locationLevelIds : [],
-            masterScopes: extra.masterScopes || null,
-            moduleScopes: extra.moduleScopes || null,
-            updatedAt: ds.updatedAt ? ds.updatedAt.toISOString() : new Date().toISOString()
-          });
-
-          inMemoryDataRights.users[targetId] = rights;
-          return rights;
         }
       } else if (targetType === 'role') {
         const role = await prisma.role.findFirst({
@@ -1037,6 +1054,10 @@ export async function getDataRightsForTarget(targetType, targetId) {
     } catch (err) {
       console.warn('[DataRights] Query from DB failed:', err.message);
     }
+  }
+
+  if (pool && pool[targetId]) {
+    return normalizeRights(pool[targetId]);
   }
 
   return null;
@@ -1064,13 +1085,14 @@ export async function saveDataRightsForTarget(targetType, targetId, rightsData) 
 
   if (isSqlServerConnected) {
     try {
+      await ensureDataScopesColumnsMax();
       if (targetType === 'user') {
         const existingAssignment = await prisma.userDataScope.findFirst({
           where: { userId: targetId },
           include: { dataScope: true }
         });
 
-        let extraData = JSON.stringify({
+        const extraData = JSON.stringify({
           allAccess: normalized.allAccess,
           scopes: normalized.scopes,
           taxonomyScopes: normalized.taxonomyScopes,
@@ -1086,28 +1108,18 @@ export async function saveDataRightsForTarget(targetType, targetId, rightsData) 
           masterScopes: normalized.masterScopes,
           moduleScopes: normalized.moduleScopes
         });
-        if (extraData.length > 950) {
-          extraData = JSON.stringify({
-            _fileStored: true,
-            allAccess: normalized.allAccess,
-            assetRestricted: normalized.assetRestricted,
-            siteRestricted: normalized.siteRestricted,
-            updatedAt: normalized.updatedAt
-          });
-        }
-        const safeJsonArr = (arr) => {
-          const str = JSON.stringify(arr || []);
-          return str.length <= 950 ? str : '[]';
-        };
+        const companyIdsJson = JSON.stringify(normalized.companyIds || []);
+        const departmentIdsJson = JSON.stringify(normalized.departmentIds || []);
+        const sectionIdsJson = JSON.stringify(normalized.sectionIds || []);
 
         if (existingAssignment && existingAssignment.dataScopeId) {
           await prisma.dataScope.update({
             where: { id: existingAssignment.dataScopeId },
             data: {
               name: `Data Rights for User ${targetId}`,
-              companyIds: safeJsonArr(normalized.companyIds),
-              departmentIds: safeJsonArr(normalized.departmentIds),
-              costCenterIds: safeJsonArr(normalized.sectionIds),
+              companyIds: companyIdsJson,
+              departmentIds: departmentIdsJson,
+              costCenterIds: sectionIdsJson,
               siteIds: extraData
             }
           });
@@ -1115,9 +1127,9 @@ export async function saveDataRightsForTarget(targetType, targetId, rightsData) 
           const newScope = await prisma.dataScope.create({
             data: {
               name: `Data Rights for User ${targetId}`,
-              companyIds: safeJsonArr(normalized.companyIds),
-              departmentIds: safeJsonArr(normalized.departmentIds),
-              costCenterIds: safeJsonArr(normalized.sectionIds),
+              companyIds: companyIdsJson,
+              departmentIds: departmentIdsJson,
+              costCenterIds: sectionIdsJson,
               siteIds: extraData
             }
           });

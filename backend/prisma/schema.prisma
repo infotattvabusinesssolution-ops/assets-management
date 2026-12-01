@@ -699,10 +699,10 @@ model DataScope {
   id            String   @id @default(uuid())
   legacyMongoId String?
   name          String
-  companyIds    String?
-  siteIds       String?
-  departmentIds String?
-  costCenterIds String?
+  companyIds    String?  @db.NVarChar(Max)
+  siteIds       String?  @db.NVarChar(Max)
+  departmentIds String?  @db.NVarChar(Max)
+  costCenterIds String?  @db.NVarChar(Max)
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
 
