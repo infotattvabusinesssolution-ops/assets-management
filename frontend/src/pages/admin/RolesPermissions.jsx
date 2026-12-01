@@ -304,8 +304,13 @@ export function RolesPermissions() {
               }
               // If saved in localStorage in this browser, merge to guarantee instant retention
               const cached = savedPermsMap[r.id] || (r.code ? savedPermsMap[r.code] : null);
+              const isDbPermsEmpty = !perms || (typeof perms === 'object' && !Array.isArray(perms) && Object.keys(perms).length === 0) || (Array.isArray(perms) && perms.length === 0);
+              const hasCached = cached && typeof cached === 'object' && Object.keys(cached).length > 0;
               if (cached) {
                 perms = cached;
+                if (isDbPermsEmpty && hasCached && r.id) {
+                  api.put(`/admin/roles/${r.id}`, { permissions: cached }).catch(() => null);
+                }
               }
 
               return {

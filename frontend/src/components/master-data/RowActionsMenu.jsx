@@ -91,6 +91,7 @@ export function RowActionsMenu({
       <button
         ref={buttonRef}
         type="button"
+        data-row-actions-menu="true"
         onClick={(e) => {
           e.stopPropagation();
           onToggle();
@@ -104,6 +105,7 @@ export function RowActionsMenu({
       {isOpen && coords && createPortal(
         <div
           ref={menuRef}
+          data-row-actions-menu="true"
           style={{
             position: 'fixed',
             top: coords.top,

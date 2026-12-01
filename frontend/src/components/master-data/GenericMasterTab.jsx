@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import { filterLocalItemsByDataRights } from '../../utils/dataRights';
 import {
   Search,
   Filter,
@@ -261,8 +262,9 @@ export function GenericMasterTab({
 
       if (activeTab === 'status-codes') {
         const custom = JSON.parse(localStorage.getItem(getScopedKey('fams_custom_status_codes')) || '[]');
-        setItems(custom);
-        setSelectedItem(custom[0] || null);
+        const scopedCustom = filterLocalItemsByDataRights(user, 'status-codes', custom, s => s.id || s.code);
+        setItems(scopedCustom);
+        setSelectedItem(scopedCustom[0] || null);
         return;
       }
 

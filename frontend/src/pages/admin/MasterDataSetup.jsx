@@ -73,6 +73,7 @@ import { DepreciationPoliciesTab } from '../../components/master-data/Depreciati
 import { DisposalStatusesTab } from '../../components/master-data/DisposalStatusesTab';
 import { ConditionsTab } from '../../components/master-data/ConditionsTab';
 import { api } from '../../services/api';
+import { isMasterTabAllowedByDataRights } from '../../utils/dataRights';
 
 function parseCSVLine(line) {
   const result = [];
@@ -659,6 +660,7 @@ export function MasterDataSetup() {
   const activeTab = searchParams.get('tab') || 'asset-groups';
 
   const isTabPermitted = (tabId) => {
+    if (!isMasterTabAllowedByDataRights(user, tabId)) return false;
     if (user?.role?.code === 'SYS_ADMIN') return true;
     if (['code-prefixes', 'audit-log'].includes(tabId)) {
       return ['SYS_ADMIN', 'ASSET_ADMIN'].includes(user?.role?.code);
@@ -976,7 +978,7 @@ export function MasterDataSetup() {
       if (addDropdownRef.current && !addDropdownRef.current.contains(e.target)) {
         setShowAddDropdown(false);
       }
-      if (activeRowMenuId && !e.target.closest('.relative')) {
+      if (activeRowMenuId && !e.target.closest('.relative') && !e.target.closest('[data-row-actions-menu="true"]')) {
         setActiveRowMenuId(null);
       }
     };

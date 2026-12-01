@@ -171,6 +171,22 @@ export function AuthProvider({ children }) {
     return () => window.removeEventListener('storage', handleStorageChange);
   }, []);
 
+  const refreshProfile = async () => {
+    if (!token) return null;
+    try {
+      const res = await api.get('/auth/profile');
+      if (!res?.success || !res.user) return null;
+      const { passwordHash, ...profile } = res.user;
+      const normalized = normalizeUserProfile(profile);
+      setUser(normalized);
+      localStorage.setItem('fams_user', JSON.stringify(normalized));
+      localStorage.setItem('fams_primary_role', normalized.role?.code || '');
+      return normalized;
+    } catch (_) {
+      return null;
+    }
+  };
+
   useEffect(() => {
     if (!token) { setLoading(false); return; }
     let active = true;
@@ -440,7 +456,7 @@ export function AuthProvider({ children }) {
 
   return (
     <AuthContext.Provider value={{
-      user, token, isAuthenticated: !!user, loading, login, logout, changePassword, activateLicense,
+      user, token, isAuthenticated: !!user, loading, login, logout, changePassword, activateLicense, refreshProfile,
       switchRole: () => false, can, hasPermission, hasMasterPermission, getMasterPermissions, hasRole
     }}>
       {children}
