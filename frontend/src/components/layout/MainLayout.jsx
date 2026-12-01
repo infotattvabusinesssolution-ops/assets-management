@@ -7,13 +7,14 @@ import { CommandPaletteModal } from '../common/CommandPaletteModal';
 import { FloatingAIAssistant } from '../common/FloatingAIAssistant';
 import { ErrorBoundary } from '../common/ErrorBoundary';
 import { useAuth } from '../../context/AuthContext';
-import { isRouteAllowedByDataRights } from '../../utils/dataRights';
+import { isRouteAllowedByDataRights, getDefaultLandingRoute } from '../../utils/dataRights';
 
 export function MainLayout() {
   const [collapsed, setCollapsed] = useState(false);
   const location = useLocation();
   const { user } = useAuth();
   const routeAllowed = isRouteAllowedByDataRights(user, location.pathname, location.search, NAV_STRUCTURE);
+  const fallbackHomePath = getDefaultLandingRoute(user, NAV_STRUCTURE);
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-white text-black relative">
@@ -32,10 +33,10 @@ export function MainLayout() {
                   Your account Data Rights do not include access to this module or view.
                 </p>
                 <Link
-                  to="/"
+                  to={fallbackHomePath}
                   className="inline-flex items-center px-4 py-2 rounded-lg bg-[#6C2BD9] text-white text-xs font-semibold hover:bg-[#5B21B6] transition"
                 >
-                  Return to Dashboard
+                  {fallbackHomePath === '/' ? 'Return to Dashboard' : 'Go to Permitted View'}
                 </Link>
               </div>
             )}

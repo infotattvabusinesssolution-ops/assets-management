@@ -1,6 +1,8 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { useNavigate, useLocation } from 'react-router-dom';
+import { NAV_STRUCTURE } from '../components/layout/Sidebar';
+import { getDefaultLandingRoute } from '../utils/dataRights';
 import { PasswordRequirementsTracker, DEFAULT_FRONTEND_POLICY } from '../components/common/PasswordRequirementsTracker';
 import { API_BASE_URL } from '../services/api';
 import {
@@ -372,10 +374,11 @@ export function Login() {
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
-  // Route authenticated user according to their assigned role & permissions
+  // Route authenticated user to an allowed screen from their Role Permissions + Data Rights
   const redirectByUserRole = (userObj) => {
     const roleCode = userObj?.role?.code || 'SYS_ADMIN';
-    const destination = ROLE_DESTINATIONS[roleCode] || '/';
+    const preferred = ROLE_DESTINATIONS[roleCode] || null;
+    const destination = getDefaultLandingRoute(userObj, NAV_STRUCTURE, preferred);
     navigate(destination);
   };
 

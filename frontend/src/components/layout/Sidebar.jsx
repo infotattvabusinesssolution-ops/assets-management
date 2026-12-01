@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { NavLink, useLocation } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
 import { Asset360Logo } from '../common/Asset360Logo';
-import { isMasterTabAllowedByDataRights } from '../../utils/dataRights';
+import { getVisibleNavItems } from '../../utils/dataRights';
 import {
   LayoutDashboard,
   Package,
@@ -335,132 +335,7 @@ export function Sidebar({ collapsed, setCollapsed }) {
     }));
   };
 
-  const isAllowedByDataRightsModule = (itemId, subPath = null) => {
-    const dr = user?.dataRights;
-    if (!dr || dr.allAccess) return true;
-    if (itemId === 'master-data' && subPath) {
-      const tabMatch = subPath.match(/tab=([^&]+)/);
-      if (tabMatch && !isMasterTabAllowedByDataRights(user, tabMatch[1])) {
-        return false;
-      }
-    }
-    if (!dr.moduleScopes || typeof dr.moduleScopes !== 'object') return true;
-    const allowedScreens = dr.moduleScopes[itemId];
-    if (!Array.isArray(allowedScreens)) return false;
-    if (!subPath) return allowedScreens.length > 0;
-    return allowedScreens.includes(subPath) || allowedScreens.includes('*');
-  };
-
-  const visibleNavItems = NAV_STRUCTURE.filter(item => {
-    if (!isAllowedByDataRightsModule(item.id)) return false;
-
-    // Only SYS_ADMIN has super-admin bypass
-    if (userRoleCode === 'SYS_ADMIN') return true;
-
-    let perms = user?.role?.permissions;
-    if (typeof perms === 'string') {
-      try { perms = JSON.parse(perms); } catch (_) { perms = null; }
-    }
-
-    // Dashboard stays visible as landing screen unless explicitly restricted by Data Rights or Role dashboard: []
-    if (item.id === 'dashboard') {
-      if (perms && typeof perms === 'object' && !Array.isArray(perms) && Array.isArray(perms.dashboard)) {
-        return perms.dashboard.length > 0;
-      }
-      return true;
-    }
-
-    // Master data module visibility check
-    if (item.id === 'master-data') {
-      if (perms && typeof perms === 'object' && !Array.isArray(perms)) {
-        // If parent master-data module is defined with actions OR any master_data_* key has View or any action
-        const modActions = perms['master-data'] || perms['master_data'];
-        if (Array.isArray(modActions) && modActions.length > 0) return true;
-        const hasAnyMasterPerm = Object.keys(perms).some(k => k.startsWith('master_data_') && Array.isArray(perms[k]) && perms[k].length > 0);
-        if (hasAnyMasterPerm) return true;
-        return false;
-      }
-      if (userRoleCode === 'ASSET_ADMIN') return true;
-      return false;
-    }
-
-    // Check dynamic permissions matrix object if configured by Administrator (empty {} means 0 permissions granted)
-    if (perms && typeof perms === 'object' && !Array.isArray(perms)) {
-      const modActions = perms[item.id] || (item.id === 'stocktakes' ? perms['audit'] : null);
-      if (Array.isArray(modActions) && modActions.length > 0) return true;
-      if (typeof modActions === 'boolean' && modActions) return true;
-      return false;
-    }
-
-    // Default fallback for unconfigured legacy roles
-    if (userRoleCode === 'ASSET_ADMIN') return true;
-    if (item.roles.includes('*')) return true;
-    return item.roles.includes(userRoleCode);
-  }).map(item => {
-    if (!item.subItems) return item;
-
-    let perms = user?.role?.permissions;
-    if (typeof perms === 'string') {
-      try { perms = JSON.parse(perms); } catch (_) { perms = null; }
-    }
-
-    const filteredSubs = item.subItems.filter(sub => {
-      if (!isAllowedByDataRightsModule(item.id, sub.path)) return false;
-
-      // Strictly reserve 'User Management', 'Data Rights', and 'Roles & Permissions' for SYS_ADMIN only
-      const subLower = sub.name.toLowerCase();
-      if (subLower.includes('roles & permissions') || subLower.includes('user management') || subLower.includes('data rights')) {
-        return userRoleCode === 'SYS_ADMIN';
-      }
-
-      if (userRoleCode === 'SYS_ADMIN') return true;
-
-      const hasConfiguredPerms = Boolean(perms && typeof perms === 'object' && !Array.isArray(perms) && Object.keys(perms).length > 0);
-      if (!hasConfiguredPerms && user?.dataRights && !user.dataRights.allAccess && Array.isArray(user.dataRights.moduleScopes?.[item.id])) {
-        return true;
-      }
-
-      // Master data granular filter
-      if (item.id === 'master-data') {
-        const tabMatch = sub.path.match(/tab=([^&]+)/);
-        const tab = tabMatch ? tabMatch[1] : '';
-        const entityKey = tab.startsWith('location-level-') ? 'location-levels' : (tab === 'classes' ? 'sub-groups' : (tab === 'asset-conditions' ? 'conditions' : tab));
-        return hasMasterPermission ? hasMasterPermission(entityKey, 'View') : true;
-      }
-
-      if (hasConfiguredPerms) {
-        const modActions = perms[item.id] || (item.id === 'stocktakes' ? perms['audit'] : []);
-        if (Array.isArray(modActions)) {
-          const subLower = sub.name.toLowerCase();
-          // Filter sub-screens by actions
-          if (subLower.includes('new') || subLower.includes('create') || subLower.includes('add')) {
-            return modActions.some(a => ['create', 'receive', 'create audit'].includes(a.toLowerCase()));
-          }
-          if (subLower.includes('edit') || subLower.includes('update')) {
-            return modActions.some(a => ['edit'].includes(a.toLowerCase()));
-          }
-          if (subLower.includes('approval') || subLower.includes('approve')) {
-            return modActions.some(a => ['approve', 'approve disposal'].includes(a.toLowerCase()));
-          }
-          if (subLower.includes('bulk upload') || subLower.includes('import')) {
-            return modActions.some(a => ['import', 'create'].includes(a.toLowerCase()));
-          }
-          // Default: if module has View or any action, allow viewing this standard screen
-          return modActions.length > 0;
-        }
-      }
-
-      if (userRoleCode === 'ASSET_ADMIN') return true;
-      if (!sub.roles || sub.roles.includes('*')) return true;
-      return sub.roles.includes(userRoleCode);
-    });
-
-    return { ...item, subItems: filteredSubs };
-  }).filter(item => {
-    // If an item has subItems but all of them are hidden due to role permissions, hide the parent item too
-    if (item.subItems && item.subItems.length === 0) return false;
-    return true;
-  });
+  const visibleNavItems = getVisibleNavItems(user, NAV_STRUCTURE, hasMasterPermission);
 
   return (
     <aside
