@@ -1,5 +1,6 @@
 import prisma from '../../config/prisma.js';
 import { isDbConnected } from '../../config/db.js';
+import { matchesUserDataRights } from '../admin/dataRights.service.js';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -224,8 +225,8 @@ export async function getPendingDisposals(req, res, next) {
 
     let pendingList = readPendingDisposalsFromFile();
     const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
-    if (tenantCompanyId) {
-      pendingList = pendingList.filter(a => a.companyId === tenantCompanyId);
+    if (tenantCompanyId || (req.userDataRights && !req.userDataRights.allAccess)) {
+      pendingList = pendingList.filter(a => matchesUserDataRights(a, req.userDataRights, tenantCompanyId));
     }
     return res.json({ success: true, assets: pendingList });
   } catch (err) { next(err); }
@@ -305,13 +306,14 @@ export async function getDisposedAssets(req, res, next) {
           });
 
         const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
+        const isFullAccess = !req.userDataRights || req.userDataRights.allAccess;
         if (Array.isArray(enrichedAssets)) {
           if (tenantCompanyId) {
-            writeDisposedAssetsToFile(enrichedAssets);
+            if (isFullAccess) writeDisposedAssetsToFile(enrichedAssets);
             return res.json({ success: true, assets: enrichedAssets });
           }
           if (enrichedAssets.length > 0) {
-            writeDisposedAssetsToFile(enrichedAssets);
+            if (isFullAccess) writeDisposedAssetsToFile(enrichedAssets);
             return res.json({ success: true, assets: enrichedAssets });
           }
         }
@@ -322,8 +324,8 @@ export async function getDisposedAssets(req, res, next) {
 
     let disposedAssets = readDisposedAssetsFromFile();
     const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
-    if (tenantCompanyId) {
-      disposedAssets = disposedAssets.filter(a => a.companyId === tenantCompanyId);
+    if (tenantCompanyId || (req.userDataRights && !req.userDataRights.allAccess)) {
+      disposedAssets = disposedAssets.filter(a => matchesUserDataRights(a, req.userDataRights, tenantCompanyId));
     }
     res.json({ success: true, assets: disposedAssets });
   } catch (err) { next(err); }

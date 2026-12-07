@@ -18,7 +18,10 @@ export async function getDashboardAnalytics(req, res) {
       dateRange,
       location,
       department,
-      company
+      company,
+      dataScopeFilter: req.dataScopeFilter || null,
+      tenantCompanyId: req.tenantCompanyId || req.user?.companyId || null,
+      userDataRights: req.userDataRights || null
     });
 
     res.json({
@@ -47,7 +50,10 @@ export async function getDrillDownRecords(req, res) {
       filterType,
       filterValue,
       page,
-      limit
+      limit,
+      dataScopeFilter: req.dataScopeFilter || null,
+      tenantCompanyId: req.tenantCompanyId || req.user?.companyId || null,
+      userDataRights: req.userDataRights || null
     });
 
     res.json({

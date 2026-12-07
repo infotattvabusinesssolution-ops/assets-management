@@ -21,9 +21,9 @@ export async function getFinancialSummary(req, res, next) {
     }
 
     const [runs, activePeriod] = await Promise.all([
-      prisma.depreciationRun.findMany(),
+      prisma.depreciationRun.findMany({ where: tenantCompanyId ? { companyId: tenantCompanyId } : {} }),
       prisma.fiscalPeriod.findFirst({
-        where: { isClosed: false },
+        where: { isClosed: false, ...(tenantCompanyId ? { companyId: tenantCompanyId } : {}) },
         orderBy: [{ year: 'desc' }, { periodNumber: 'desc' }]
       })
     ]);
@@ -109,7 +109,9 @@ export async function toggleFiscalPeriodStatus(req, res, next) {
 
 export async function getDepreciationRuns(req, res, next) {
   try {
+    const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
     const runs = await prisma.depreciationRun.findMany({
+      where: tenantCompanyId ? { companyId: tenantCompanyId } : {},
       include: {
         company: true,
         fiscalPeriod: true,
@@ -136,8 +138,12 @@ export async function getRunDetails(req, res, next) {
 
     if (!depRun) return res.status(404).json({ success: false, message: 'Depreciation run not found' });
 
+    const scopeFilter = req.dataScopeFilter || {};
     const entries = await prisma.depreciationEntry.findMany({
-      where: { depreciationRunId: id },
+      where: {
+        depreciationRunId: id,
+        ...(Object.keys(scopeFilter).length > 0 ? { asset: scopeFilter } : {})
+      },
       orderBy: { createdAt: 'asc' }
     });
 

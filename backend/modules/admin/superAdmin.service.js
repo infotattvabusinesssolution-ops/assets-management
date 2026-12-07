@@ -215,8 +215,6 @@ export async function provisionCompany({
   adminPhone = null,
   superAdminId = null
 }) {
-  await ensureMultiTenantTables();
-
   if (!companyName || !companyName.trim()) {
     throw new Error('Company Name is required.');
   }
@@ -234,8 +232,34 @@ export async function provisionCompany({
   const cleanName = companyName.trim();
   const cleanUsername = adminUsername.trim();
   const cleanEmail = adminEmail.trim().toLowerCase();
-  const finalPassword = adminPassword && adminPassword.trim() 
-    ? adminPassword.trim() 
+
+  if (!/^[A-Z0-9_-]{2,20}$/.test(cleanCode)) {
+    throw new Error('Company Code must be 2–20 characters using letters, numbers, "-" or "_".');
+  }
+  if (/\s/.test(cleanUsername) || cleanUsername.length < 2) {
+    throw new Error('System Administrator Username must be at least 2 characters with no spaces.');
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    throw new Error(`Invalid System Administrator Email "${cleanEmail}". Please provide a valid email address (e.g. admin@company.com).`);
+  }
+
+  const parsedMaxUsers = Number(maxUsers);
+  const parsedMaxBranches = Number(maxBranches);
+  const parsedExpiryDays = Number(expiryDays);
+  if (!Number.isInteger(parsedMaxUsers) || parsedMaxUsers < 1) {
+    throw new Error('Maximum Users must be a whole number of at least 1.');
+  }
+  if (!Number.isInteger(parsedMaxBranches) || parsedMaxBranches < 1) {
+    throw new Error('Maximum Branches must be a whole number of at least 1.');
+  }
+  if (!Number.isFinite(parsedExpiryDays) || parsedExpiryDays < 1) {
+    throw new Error('License Validity (days) must be at least 1 day.');
+  }
+
+  await ensureMultiTenantTables();
+
+  const finalPassword = adminPassword && adminPassword.trim()
+    ? adminPassword.trim()
     : generateSecureTemporaryPassword(cleanCode);
 
   // Get Super Admin ID if not passed
@@ -244,143 +268,164 @@ export async function provisionCompany({
     const sAdmin = await getOrCreateSuperAdmin();
     sAdminId = sAdmin?.id;
   }
+  const resolvedSuperAdminId =
+    sAdminId && sAdminId !== 'superadmin-root' ? sAdminId : null;
 
   // Calculate Expiry Date
   const expiryDate = new Date();
-  expiryDate.setDate(expiryDate.getDate() + Number(expiryDays || 365));
+  expiryDate.setDate(expiryDate.getDate() + Math.floor(parsedExpiryDays));
 
   const licenseKey = generateLicenseKey(cleanCode);
   const passwordHash = await bcrypt.hash(finalPassword, 10);
 
   if (isDbConnected()) {
-    // 1. Check for duplicate company code
-    const existingCompany = await prisma.company.findUnique({
-      where: { code: cleanCode }
-    });
-    if (existingCompany) {
-      throw new Error(`A company with code "${cleanCode}" already exists.`);
-    }
+    try {
+      const { newCompany, newLicense, newBranch, newAdminUser } =
+        await prisma.$transaction(async (tx) => {
+          // 1. Check for duplicate company code
+          const existingCompany = await tx.company.findUnique({
+            where: { code: cleanCode }
+          });
+          if (existingCompany) {
+            throw new Error(`A company with code "${cleanCode}" already exists.`);
+          }
 
-    // 2. Check for duplicate username or email
-    const existingUser = await prisma.user.findFirst({
-      where: {
-        OR: [{ username: cleanUsername }, { email: cleanEmail }]
-      }
-    });
-    if (existingUser) {
-      throw new Error(`A user with username "${cleanUsername}" or email "${cleanEmail}" already exists.`);
-    }
+          // 2. Check for duplicate username or email
+          const existingUser = await tx.user.findFirst({
+            where: {
+              OR: [{ username: cleanUsername }, { email: cleanEmail }]
+            }
+          });
+          if (existingUser) {
+            throw new Error(`A user with username "${cleanUsername}" or email "${cleanEmail}" already exists.`);
+          }
 
-    // 3. Resolve or create SYS_ADMIN role
-    let sysAdminRole = await prisma.role.findFirst({
-      where: { code: 'SYS_ADMIN' }
-    });
-    if (!sysAdminRole) {
-      sysAdminRole = await prisma.role.create({
-        data: {
-          name: 'System Administrator',
-          code: 'SYS_ADMIN',
-          description: 'Full administrative access over company operations',
-          permissions: JSON.stringify(['*']),
-          isSystem: true,
-          active: true
+          // 3. Resolve or create SYS_ADMIN role
+          let sysAdminRole = await tx.role.findFirst({
+            where: { code: 'SYS_ADMIN' }
+          });
+          if (!sysAdminRole) {
+            sysAdminRole = await tx.role.create({
+              data: {
+                name: 'System Administrator',
+                code: 'SYS_ADMIN',
+                description: 'Full administrative access over company operations',
+                permissions: JSON.stringify(['*']),
+                isSystem: true,
+                active: true
+              }
+            });
+          }
+
+          // 4. Create Company
+          const createdCompany = await tx.company.create({
+            data: {
+              name: cleanName,
+              code: cleanCode,
+              currency: (currency || 'USD').trim().toUpperCase(),
+              taxId: taxId || null,
+              address: address || null,
+              active: true,
+              superAdminId: resolvedSuperAdminId
+            }
+          });
+
+          // 5. Create License (pending client activation with license key)
+          const createdLicense = await tx.license.create({
+            data: {
+              companyId: createdCompany.id,
+              licenseKey,
+              maxUsers: parsedMaxUsers,
+              maxBranches: parsedMaxBranches,
+              expiryDate,
+              isActive: false
+            }
+          });
+
+          // 6. Create Initial Branch
+          const createdBranch = await tx.branch.create({
+            data: {
+              companyId: createdCompany.id,
+              code: `${cleanCode}-BR-01`,
+              name: (branchName || 'Head Office').trim(),
+              city: branchCity || null,
+              isActive: true
+            }
+          });
+
+          // 7. Create matching Site (for physical asset localization in FAMS)
+          await tx.site.create({
+            data: {
+              companyId: createdCompany.id,
+              code: `${cleanCode}-HQ`,
+              name: (branchName || 'Head Office Campus').trim(),
+              city: branchCity || null,
+              type: 'Head Office',
+              active: true
+            }
+          });
+
+          // 8. Create the Company System Administrator User
+          const createdAdminUser = await tx.user.create({
+            data: {
+              username: cleanUsername,
+              email: cleanEmail,
+              passwordHash,
+              fullName: adminFullName || `${cleanName} System Administrator`,
+              phone: adminPhone || null,
+              roleId: sysAdminRole.id,
+              companyId: createdCompany.id,
+              branchId: createdBranch.id,
+              active: true,
+              forcePasswordChange: true
+            }
+          });
+
+          // 9. Create Default Company Password Policy
+          await tx.companyPasswordPolicy.create({
+            data: {
+              companyId: createdCompany.id,
+              minLength: 8,
+              maxLength: 32,
+              requireUppercase: true,
+              requireLowercase: true,
+              requireNumber: true,
+              requireSpecialChar: true,
+              preventSpaces: true
+            }
+          });
+
+          return {
+            newCompany: createdCompany,
+            newLicense: createdLicense,
+            newBranch: createdBranch,
+            newAdminUser: createdAdminUser
+          };
+        }, { timeout: 15000 });
+
+      return {
+        success: true,
+        company: newCompany,
+        license: newLicense,
+        branch: newBranch,
+        systemAdmin: {
+          id: newAdminUser.id,
+          username: newAdminUser.username,
+          email: newAdminUser.email,
+          fullName: newAdminUser.fullName,
+          temporaryPassword: finalPassword,
+          forcePasswordChange: true
         }
-      });
+      };
+    } catch (err) {
+      if (err?.code === 'P2002') {
+        const target = Array.isArray(err.meta?.target)
+          ? err.meta.target.join(', ')
+          : (err.meta?.target || 'unique field');
+        throw new Error(`Provisioning cancelled: duplicate value for ${target}. No records were created.`);
+      }
+      throw new Error(err?.message || 'Provisioning failed and all changes were rolled back.');
     }
-
-    // 4. Create Company
-    const newCompany = await prisma.company.create({
-      data: {
-        name: cleanName,
-        code: cleanCode,
-        currency: currency || 'USD',
-        taxId,
-        address,
-        active: true,
-        superAdminId: sAdminId
-      }
-    });
-
-    // 5. Create License (pending client activation with license key)
-    const newLicense = await prisma.license.create({
-      data: {
-        companyId: newCompany.id,
-        licenseKey,
-        maxUsers: Number(maxUsers) || 100,
-        maxBranches: Number(maxBranches) || 5,
-        expiryDate,
-        isActive: false
-      }
-    });
-
-    // 6. Create Initial Branch
-    const newBranch = await prisma.branch.create({
-      data: {
-        companyId: newCompany.id,
-        code: `${cleanCode}-BR-01`,
-        name: branchName || 'Head Office',
-        city: branchCity,
-        isActive: true
-      }
-    });
-
-    // 7. Also create matching Site (for physical asset localization in FAMS)
-    const newSite = await prisma.site.create({
-      data: {
-        companyId: newCompany.id,
-        code: `${cleanCode}-HQ`,
-        name: branchName || 'Head Office Campus',
-        city: branchCity,
-        type: 'Head Office',
-        active: true
-      }
-    }).catch(() => null);
-
-    // 8. Create the Company System Administrator User
-    const newAdminUser = await prisma.user.create({
-      data: {
-        username: cleanUsername,
-        email: cleanEmail,
-        passwordHash,
-        fullName: adminFullName || `${cleanName} System Administrator`,
-        phone: adminPhone,
-        roleId: sysAdminRole.id,
-        companyId: newCompany.id,
-        branchId: newBranch.id,
-        siteId: newSite?.id,
-        active: true,
-        forcePasswordChange: true
-      }
-    });
-
-    // 9. Create Default Company Password Policy
-    await prisma.companyPasswordPolicy.create({
-      data: {
-        companyId: newCompany.id,
-        minLength: 8,
-        maxLength: 32,
-        requireUppercase: true,
-        requireLowercase: true,
-        requireNumber: true,
-        requireSpecialChar: true,
-        preventSpaces: true
-      }
-    }).catch(() => null);
-
-    return {
-      success: true,
-      company: newCompany,
-      license: newLicense,
-      branch: newBranch,
-      systemAdmin: {
-        id: newAdminUser.id,
-        username: newAdminUser.username,
-        email: newAdminUser.email,
-        fullName: newAdminUser.fullName,
-        temporaryPassword: finalPassword,
-        forcePasswordChange: true
-      }
-    };
   }
 
   // Fallback if DB offline
@@ -811,6 +856,7 @@ export async function deleteCompanyCascade(companyCodeOrId, { force = false } = 
 
   const compId = company.id;
   const userIds = (company.users || []).map(u => u.id);
+  const branchIds = (company.branches || []).map(b => b.id);
   const siteIds = (company.sites || []).map(s => s.id);
   const deptIds = (company.departments || []).map(d => d.id);
   const costCenterIds = (company.costCenters || []).map(c => c.id);
@@ -819,20 +865,19 @@ export async function deleteCompanyCascade(companyCodeOrId, { force = false } = 
   // -------------------------------------------------------------
   // STEP 1: UNLINK EXTERNAL USER & EMPLOYEE & ASSET REFERENCES TO THIS COMPANY'S TAXONOMY
   // -------------------------------------------------------------
-  // Any user in the entire DB pointing to this company's cost center, department, site, or branch
+  // Any user in the entire DB pointing to this company's cost center, department, or branch
   await prisma.user.updateMany({
     where: {
       OR: [
         ...(costCenterIds.length > 0 ? [{ costCenterId: { in: costCenterIds } }] : []),
         ...(deptIds.length > 0 ? [{ departmentId: { in: deptIds } }] : []),
-        ...(siteIds.length > 0 ? [{ siteId: { in: siteIds } }] : []),
+        ...(branchIds.length > 0 ? [{ branchId: { in: branchIds } }] : []),
         { companyId: compId }
       ]
     },
     data: {
       costCenterId: null,
       departmentId: null,
-      siteId: null,
       branchId: null
     }
   }).catch(() => null);

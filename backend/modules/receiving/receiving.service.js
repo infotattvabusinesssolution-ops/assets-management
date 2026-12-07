@@ -114,11 +114,10 @@ function mapDraftHistory(draft) {
 
 function buildReceiptVisibilityWhere(userId, user) {
   const where = { status: { not: 'PURCHASE_ORDER' } };
+  if (user?.companyId) where.companyId = user.companyId;
   const roleCode = String(user?.role?.code || '').toUpperCase();
   if (roleCode === 'SYS_ADMIN' || roleCode === 'ADMIN') return where;
-  if (user?.companyId) where.companyId = user.companyId;
-  if (user?.siteId) where.siteId = user.siteId;
-  if (!user?.companyId && !user?.siteId && userId) where.receivedByUserId = userId;
+  if (!user?.companyId && userId) where.receivedByUserId = userId;
   return where;
 }
 
@@ -509,13 +508,41 @@ export class ReceivingService {
   /**
    * Search / Query Receiving History
    */
-  static async getHistoryRecords(filters = {}, userId, user) {
+  static async getHistoryRecords(filters = {}, userId, user, dataScopeFilter = null, userDataRights = null) {
     if (!isSqlServerConnected) throw new Error('Database is unavailable.');
-    const receipts = await prisma.receipt.findMany({
+    let receipts = await prisma.receipt.findMany({
       where: buildReceiptVisibilityWhere(userId, user),
       include: { site: true, lineItems: { include: { category: true } } },
       orderBy: { receivedDate: 'desc' }
     });
+    if (userDataRights && !userDataRights.allAccess) {
+      const scopes = Array.isArray(userDataRights.scopes) ? userDataRights.scopes : [];
+      const hasOrg = scopes.length > 0 || (userDataRights.companyIds?.length > 0) || (userDataRights.departmentIds?.length > 0) || (userDataRights.sectionIds?.length > 0);
+      if (!hasOrg) {
+        receipts = [];
+      } else if (!scopes.some(s => s.companyId && !s.departmentId && !s.sectionId)) {
+        const scopedAssets = await prisma.asset.findMany({ where: dataScopeFilter || {}, select: { id: true } }).catch(() => []);
+        const allowedAssetIds = new Set(scopedAssets.map(a => a.id));
+        const deptIds = Array.from(new Set([...(userDataRights.departmentIds || []), ...scopes.map(s => s.departmentId).filter(Boolean)]));
+        const secIds = Array.from(new Set([...(userDataRights.sectionIds || []), ...scopes.map(s => s.sectionId).filter(Boolean)]));
+        const scopedUsers = await prisma.user.findMany({
+          where: {
+            ...(user?.companyId ? { companyId: user.companyId } : {}),
+            OR: [
+              ...(secIds.length > 0 ? [{ costCenterId: { in: secIds } }] : []),
+              ...(deptIds.length > 0 && secIds.length === 0 ? [{ departmentId: { in: deptIds } }] : [])
+            ]
+          },
+          select: { id: true, username: true }
+        }).catch(() => []);
+        const allowedUserKeys = new Set(scopedUsers.flatMap(u => [u.id, u.username]).filter(Boolean));
+        receipts = receipts.filter(r => {
+          const lineIds = (r.lineItems || []).flatMap(l => parseStoredIds(l.createdAssetIds));
+          if (lineIds.length > 0) return lineIds.some(id => allowedAssetIds.has(id));
+          return r.receivedByUserId ? allowedUserKeys.has(r.receivedByUserId) : false;
+        });
+      }
+    }
     const assetIds = [...new Set(receipts.flatMap((receipt) => (receipt.lineItems || []).flatMap((line) => parseStoredIds(line.createdAssetIds))))];
     const [assets, tags, users] = await Promise.all([
       assetIds.length ? prisma.asset.findMany({ where: { id: { in: assetIds } }, include: { category: { select: { name: true } }} }) : [],
@@ -565,8 +592,8 @@ export class ReceivingService {
     return this.getHistoryRecords(filters);
   }
 
-  static async getHistoryPage(filters = {}, userId, user) {
-    const records = await this.getHistoryRecords(filters, userId, user);
+  static async getHistoryPage(filters = {}, userId, user, dataScopeFilter = null, userDataRights = null) {
+    const records = await this.getHistoryRecords(filters, userId, user, dataScopeFilter, userDataRights);
     const pageSize = Math.min(Math.max(Number.parseInt(filters.pageSize, 10) || 10, 1), 100);
     const total = records.length;
     const page = Math.min(Math.max(Number.parseInt(filters.page, 10) || 1, 1), Math.max(1, Math.ceil(total / pageSize)));
@@ -581,7 +608,7 @@ export class ReceivingService {
     return { records: records.slice(offset, offset + pageSize), total, page, pageSize, totalPages: Math.ceil(total / pageSize) };
   }
 
-  static async getHistoryDetail(id, userId, user) {
+  static async getHistoryDetail(id, userId, user, dataScopeFilter = null, userDataRights = null) {
     const draftRecord = await this.getDraftById(id, userId);
     if (draftRecord) return mapDraftHistory(draftRecord);
     if (!isSqlServerConnected) throw new Error('Database is unavailable.');
@@ -590,6 +617,16 @@ export class ReceivingService {
       include: { site: true, lineItems: { include: { category: true } } }
     });
     if (!receipt) return null;
+    if (userDataRights && !userDataRights.allAccess) {
+      const scopes = Array.isArray(userDataRights.scopes) ? userDataRights.scopes : [];
+      const lineIds = (receipt.lineItems || []).flatMap(l => parseStoredIds(l.createdAssetIds));
+      if (lineIds.length > 0 && !scopes.some(s => s.companyId && !s.departmentId && !s.sectionId)) {
+        const matchCount = await prisma.asset.count({
+          where: { AND: [{ id: { in: lineIds } }, dataScopeFilter || {}] }
+        }).catch(() => 0);
+        if (matchCount === 0) return null;
+      }
+    }
     const assetIds = [...new Set(receipt.lineItems.flatMap((line) => parseStoredIds(line.createdAssetIds)))];
     const [assets, tags, receivedByUser] = await Promise.all([
       assetIds.length ? prisma.asset.findMany({ where: { id: { in: assetIds } }, include: { category: { select: { name: true } } } }) : [],

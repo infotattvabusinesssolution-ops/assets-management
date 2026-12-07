@@ -269,32 +269,85 @@ export async function getDashboardAnalytics({
   dateRange = '2025',
   location = 'All',
   department = 'All',
-  company = 'All'
+  company = 'All',
+  dataScopeFilter = null,
+  tenantCompanyId = null,
+  userDataRights = null
 } = {}) {
   let kpis = { ...DEFAULT_KPIS };
   let categoryChart = [...ASSETS_BY_CATEGORY];
   let locationChart = [...ASSETS_BY_LOCATION];
   let statusChart = [...ASSET_STATUS_DATA];
 
-  // If live SQL Server is connected, supplement with live database aggregates
+  // If live SQL Server is connected, compute strictly scoped database aggregates
   if (isSqlServerConnected) {
     try {
-      const dbTotal = await prisma.asset.count({ where: { active: true } });
-      if (dbTotal > 0) {
-        kpis.totalAssets = dbTotal;
-      }
-      const dbMaintenance = await prisma.asset.count({
-        where: { active: true, lifecycleStatus: 'UNDER_MAINTENANCE' }
-      });
-      if (dbMaintenance > 0) {
-        const inMaintItem = statusChart.find(s => s.status === 'In Maintenance');
-        if (inMaintItem) inMaintItem.count = dbMaintenance;
-      }
-      const dbWo = await prisma.maintenanceWorkOrder.count({
-        where: { status: { in: ['OPEN', 'ASSIGNED', 'IN_PROGRESS'] } }
-      });
-      if (dbWo > 0) {
+      const scopeWhere = (dataScopeFilter && Object.keys(dataScopeFilter).length > 0)
+        ? dataScopeFilter
+        : (tenantCompanyId ? { companyId: tenantCompanyId } : {});
+      const assetWhere = { ...scopeWhere, active: true };
+
+      const [dbAssets, dbWo] = await Promise.all([
+        prisma.asset.findMany({
+          where: assetWhere,
+          select: {
+            id: true,
+            lifecycleStatus: true,
+            category: { select: { name: true } },
+            site: { select: { name: true } }
+          }
+        }),
+        prisma.maintenanceWorkOrder.count({
+          where: {
+            status: { in: ['OPEN', 'ASSIGNED', 'IN_PROGRESS'] },
+            ...(Object.keys(scopeWhere).length > 0 ? { asset: scopeWhere } : {})
+          }
+        })
+      ]);
+
+      const isScoped = Boolean(tenantCompanyId || (userDataRights && !userDataRights.allAccess));
+      if (dbAssets.length > 0 || isScoped) {
+        const total = dbAssets.length;
+        kpis.totalAssets = total;
         kpis.activeWorkOrders = dbWo;
+
+        const distinctSites = new Set(dbAssets.map(a => a.site?.name).filter(Boolean));
+        kpis.locationCount = distinctSites.size;
+        kpis.locationText = `${distinctSites.size} Location${distinctSites.size === 1 ? '' : 's'}`;
+
+        const palette = ['#3B82F6', '#60A5FA', '#F59E0B', '#EF4444', '#06B6D4', '#1E40AF', '#94A3B8'];
+        const catCounts = new Map();
+        const locCounts = new Map();
+        const statCounts = new Map();
+
+        dbAssets.forEach(a => {
+          const catName = a.category?.name || 'General';
+          catCounts.set(catName, (catCounts.get(catName) || 0) + 1);
+          const locName = a.site?.name || 'Unassigned';
+          locCounts.set(locName, (locCounts.get(locName) || 0) + 1);
+          const st = a.lifecycleStatus || 'ACTIVE';
+          statCounts.set(st, (statCounts.get(st) || 0) + 1);
+        });
+
+        categoryChart = Array.from(catCounts.entries()).map(([name, count], idx) => ({
+          name,
+          count,
+          pct: total > 0 ? Math.round((count / total) * 100) : 0,
+          color: palette[idx % palette.length]
+        }));
+
+        locationChart = Array.from(locCounts.entries()).map(([locName, count], idx) => ({
+          location: locName,
+          count,
+          fill: idx === 0 ? '#3B82F6' : (idx === 1 ? '#60A5FA' : '#93C5FD')
+        }));
+
+        statusChart = Array.from(statCounts.entries()).map(([statusName, count], idx) => ({
+          status: statusName,
+          count,
+          pct: total > 0 ? Math.round((count / total) * 100) : 0,
+          color: palette[idx % palette.length]
+        }));
       }
     } catch (err) {
       console.warn('[ReportingAnalytics] Live database query failed, using authoritative snapshot:', err.message);
@@ -337,9 +390,72 @@ export async function getDrillDownRecords({
   filterType,
   filterValue,
   page = 1,
-  limit = 20
+  limit = 20,
+  dataScopeFilter = null,
+  tenantCompanyId = null,
+  userDataRights = null
 }) {
-  let records = [...SEED_DRILL_DOWN_ASSETS];
+  const p = Math.max(1, parseInt(page, 10) || 1);
+  const l = Math.max(1, parseInt(limit, 10) || 20);
+
+  if (isSqlServerConnected) {
+    try {
+      const scopeWhere = (dataScopeFilter && Object.keys(dataScopeFilter).length > 0)
+        ? dataScopeFilter
+        : (tenantCompanyId ? { companyId: tenantCompanyId } : {});
+      const where = { ...scopeWhere, active: true };
+
+      if (filterType === 'status' && filterValue) {
+        where.lifecycleStatus = { contains: filterValue };
+      } else if (filterType === 'category' && filterValue) {
+        where.category = { name: { contains: filterValue } };
+      } else if (filterType === 'location' && filterValue) {
+        where.site = { name: { contains: filterValue } };
+      } else if (metricKey === 'maintenanceCost') {
+        where.lifecycleStatus = 'UNDER_MAINTENANCE';
+      }
+
+      const [total, rows] = await Promise.all([
+        prisma.asset.count({ where }),
+        prisma.asset.findMany({
+          where,
+          include: {
+            category: { select: { name: true } },
+            site: { select: { name: true } },
+            department: { select: { name: true } },
+            custodian: { select: { fullName: true } }
+          },
+          orderBy: { updatedAt: 'desc' },
+          skip: (p - 1) * l,
+          take: l
+        })
+      ]);
+
+      return {
+        total,
+        page: p,
+        limit: l,
+        metricKey,
+        filterType,
+        filterValue,
+        records: rows.map(a => ({
+          id: a.id,
+          assetId: a.assetId,
+          description: a.description,
+          category: a.category?.name || '-',
+          location: a.site?.name || '-',
+          department: a.department?.name || '-',
+          custodian: a.custodian?.fullName || '-',
+          status: a.lifecycleStatus || 'ACTIVE',
+          cost: a.acquisitionValue ? `${a.currency || 'USD'} ${Number(a.acquisitionValue).toLocaleString()}` : '-'
+        }))
+      };
+    } catch (err) {
+      console.warn('[ReportingAnalytics] Live drill-down failed:', err.message);
+    }
+  }
+
+  let records = (userDataRights && !userDataRights.allAccess) ? [] : [...SEED_DRILL_DOWN_ASSETS];
 
   if (filterType === 'status') {
     records = records.filter(r => r.status.toLowerCase().includes((filterValue || '').toLowerCase()));
@@ -353,20 +469,7 @@ export async function getDrillDownRecords({
     records = records.filter(r => r.status === 'In Maintenance' || r.workOrdersCount > 1);
   }
 
-  // If filtered list is empty, return representative sample matching the requested metric
-  if (records.length === 0) {
-    records = SEED_DRILL_DOWN_ASSETS.slice(0, 4).map((a, i) => ({
-      ...a,
-      id: `${a.id}-filtered-${i}`,
-      category: filterType === 'category' ? filterValue : a.category,
-      location: filterType === 'location' ? filterValue : a.location,
-      status: filterType === 'status' ? filterValue : a.status
-    }));
-  }
-
   const total = records.length;
-  const p = Math.max(1, parseInt(page, 10) || 1);
-  const l = Math.max(1, parseInt(limit, 10) || 20);
   const start = (p - 1) * l;
   const paginated = records.slice(start, start + l);
 

@@ -1241,7 +1241,7 @@ export async function getEffectiveDataRightsForUser(user) {
 }
 
 /**
- * Builds the Prisma WHERE condition for Asset queries from effective data rights.
+ * Builds the Prisma WHERE condition for Asset queries strictly from Company -> Department -> Section Data Rights.
  */
 export function buildDataScopeWhereClause(effectiveRights, tenantCompanyId = null) {
   if (!effectiveRights || effectiveRights.allAccess) {
@@ -1255,31 +1255,46 @@ export function buildDataScopeWhereClause(effectiveRights, tenantCompanyId = nul
   }
 
   const scopes = Array.isArray(effectiveRights.scopes) ? effectiveRights.scopes : [];
-  const taxonomyScopes = Array.isArray(effectiveRights.taxonomyScopes) ? effectiveRights.taxonomyScopes : [];
   const companyIds = Array.isArray(effectiveRights.companyIds) ? effectiveRights.companyIds : [];
   const departmentIds = Array.isArray(effectiveRights.departmentIds) ? effectiveRights.departmentIds : [];
   const sectionIds = Array.isArray(effectiveRights.sectionIds) ? effectiveRights.sectionIds : [];
-  const assetGroupIds = Array.isArray(effectiveRights.assetGroupIds) ? effectiveRights.assetGroupIds : [];
-  const assetSubGroupIds = Array.isArray(effectiveRights.assetSubGroupIds) ? effectiveRights.assetSubGroupIds : [];
-  const categoryIds = Array.isArray(effectiveRights.categoryIds) ? effectiveRights.categoryIds : [];
-  const subCategoryIds = Array.isArray(effectiveRights.subCategoryIds) ? effectiveRights.subCategoryIds : [];
-  const assetIds = Array.isArray(effectiveRights.assetIds) ? effectiveRights.assetIds : [];
-  const assetRestricted = Boolean(effectiveRights.assetRestricted);
-  const siteIds = Array.isArray(effectiveRights.siteIds) ? effectiveRights.siteIds : [];
-  const siteRestricted = Boolean(effectiveRights.siteRestricted);
-  const masterScopes = (effectiveRights.masterScopes && typeof effectiveRights.masterScopes === 'object')
-    ? effectiveRights.masterScopes
-    : null;
 
-  // 1. Organization Hierarchy Clauses
+  const hasOrgSelections = scopes.length > 0 || companyIds.length > 0 || departmentIds.length > 0 || sectionIds.length > 0;
+  if (!hasOrgSelections) {
+    return { id: '__no_data_access__' };
+  }
+
   if (scopes.length > 0) {
     const orClauses = scopes.map(s => {
-      const clause = {};
-      if (s.companyId) clause.companyId = s.companyId;
-      if (s.departmentId) clause.departmentId = s.departmentId;
-      if (s.sectionId) clause.costCenterId = s.sectionId;
-      return clause;
-    }).filter(c => Object.keys(c).length > 0);
+      const compConstraint = (!tenantCompanyId && s.companyId) ? { companyId: s.companyId } : {};
+
+      if (s.departmentId && s.sectionId) {
+        return {
+          ...compConstraint,
+          OR: [
+            { departmentId: s.departmentId, costCenterId: s.sectionId },
+            { departmentId: null, custodian: { is: { departmentId: s.departmentId, costCenterId: s.sectionId } } },
+            { departmentId: s.departmentId, costCenterId: null, custodian: { is: { costCenterId: s.sectionId } } }
+          ]
+        };
+      }
+
+      if (s.departmentId) {
+        return {
+          ...compConstraint,
+          OR: [
+            { departmentId: s.departmentId },
+            { departmentId: null, custodian: { is: { departmentId: s.departmentId } } }
+          ]
+        };
+      }
+
+      if (s.companyId) {
+        return { companyId: tenantCompanyId || s.companyId };
+      }
+
+      return null;
+    }).filter(Boolean);
 
     if (orClauses.length === 1) {
       andConditions.push(orClauses[0]);
@@ -1293,112 +1308,23 @@ export function buildDataScopeWhereClause(effectiveRights, tenantCompanyId = nul
       });
     }
     if (departmentIds.length > 0) {
+      const deptVal = departmentIds.length === 1 ? departmentIds[0] : { in: departmentIds };
       andConditions.push({
-        departmentId: departmentIds.length === 1 ? departmentIds[0] : { in: departmentIds }
+        OR: [
+          { departmentId: deptVal },
+          { departmentId: null, custodian: { is: { departmentId: deptVal } } }
+        ]
       });
     }
     if (sectionIds.length > 0) {
+      const secVal = sectionIds.length === 1 ? sectionIds[0] : { in: sectionIds };
       andConditions.push({
-        costCenterId: sectionIds.length === 1 ? sectionIds[0] : { in: sectionIds }
+        OR: [
+          { costCenterId: secVal },
+          { costCenterId: null, custodian: { is: { costCenterId: secVal } } }
+        ]
       });
     }
-  }
-
-  // 2. Asset Taxonomy Hierarchy Clauses (Group -> Sub-Group -> Category -> Sub-Category)
-  if (taxonomyScopes.length > 0) {
-    const taxOrClauses = taxonomyScopes.map(ts => {
-      if (ts.subCategoryId) {
-        return { assetClassId: ts.subCategoryId };
-      }
-      if (ts.categoryId) {
-        return { categoryId: ts.categoryId };
-      }
-      if (ts.assetSubGroupId) {
-        return { category: { assetSubGroupId: ts.assetSubGroupId } };
-      }
-      if (ts.assetGroupId) {
-        return { category: { assetSubGroup: { assetGroupId: ts.assetGroupId } } };
-      }
-      return null;
-    }).filter(Boolean);
-
-    if (taxOrClauses.length === 1) {
-      andConditions.push(taxOrClauses[0]);
-    } else if (taxOrClauses.length > 1) {
-      andConditions.push({ OR: taxOrClauses });
-    }
-  } else if (subCategoryIds.length > 0) {
-    andConditions.push({
-      assetClassId: subCategoryIds.length === 1 ? subCategoryIds[0] : { in: subCategoryIds }
-    });
-  } else if (categoryIds.length > 0) {
-    andConditions.push({
-      categoryId: categoryIds.length === 1 ? categoryIds[0] : { in: categoryIds }
-    });
-  } else if (assetSubGroupIds.length > 0) {
-    andConditions.push({
-      category: {
-        assetSubGroupId: assetSubGroupIds.length === 1 ? assetSubGroupIds[0] : { in: assetSubGroupIds }
-      }
-    });
-  } else if (assetGroupIds.length > 0) {
-    andConditions.push({
-      category: {
-        assetSubGroup: {
-          assetGroupId: assetGroupIds.length === 1 ? assetGroupIds[0] : { in: assetGroupIds }
-        }
-      }
-    });
-  }
-
-  // 3. Specific Asset selection (includes child assets whose parentAssetId is selected)
-  if (assetRestricted && assetIds.length === 0) {
-    andConditions.push({ id: '__none__' });
-  } else if (assetIds.length > 0) {
-    andConditions.push({
-      OR: [
-        { id: assetIds.length === 1 ? assetIds[0] : { in: assetIds } },
-        { parentAssetId: assetIds.length === 1 ? assetIds[0] : { in: assetIds } }
-      ]
-    });
-  }
-
-  // 4. Location / Site restriction
-  if (siteRestricted && siteIds.length === 0) {
-    andConditions.push({ id: '__none__' });
-  } else if (siteIds.length > 0) {
-    andConditions.push({
-      siteId: siteIds.length === 1 ? siteIds[0] : { in: siteIds }
-    });
-  }
-
-  // 5. Explicit Master Data attribute restrictions on Asset records (when narrowed below All)
-  if (masterScopes) {
-    if (Array.isArray(masterScopes.custodians)) {
-      andConditions.push({
-        custodianId: masterScopes.custodians.length > 0 ? { in: masterScopes.custodians } : '__none__'
-      });
-    }
-    if (Array.isArray(masterScopes.manufacturers)) {
-      andConditions.push({
-        manufacturerId: masterScopes.manufacturers.length > 0 ? { in: masterScopes.manufacturers } : '__none__'
-      });
-    }
-    if (Array.isArray(masterScopes['status-codes'])) {
-      andConditions.push({
-        lifecycleStatus: masterScopes['status-codes'].length > 0 ? { in: masterScopes['status-codes'] } : '__none__'
-      });
-    }
-  }
-
-  const hasOrgSelections = scopes.length > 0 || companyIds.length > 0 || departmentIds.length > 0 || sectionIds.length > 0;
-  const hasTaxSelections = taxonomyScopes.length > 0 || assetGroupIds.length > 0 || assetSubGroupIds.length > 0 || categoryIds.length > 0 || subCategoryIds.length > 0;
-  const hasAssetSelections = assetIds.length > 0;
-  const hasSiteSelections = siteIds.length > 0;
-  const hasMasterSelections = Boolean(masterScopes && Object.values(masterScopes).some(v => Array.isArray(v) && v.length > 0));
-
-  if (!hasOrgSelections && !hasTaxSelections && !hasAssetSelections && !hasSiteSelections && !hasMasterSelections) {
-    return { id: '__no_data_access__' };
   }
 
   if (andConditions.length === 0) return {};
@@ -1407,7 +1333,7 @@ export function buildDataScopeWhereClause(effectiveRights, tenantCompanyId = nul
 }
 
 /**
- * Returns clean ID arrays & flags for filtering Master Data & Admin screens
+ * Returns clean Company / Department / Section ID arrays & flags for filtering Master Data & Admin screens
  */
 export function getScopedMasterFilters(req) {
   const rights = req?.userDataRights;
@@ -1438,7 +1364,6 @@ export function getScopedMasterFilters(req) {
   }
 
   const scopes = Array.isArray(rights.scopes) ? rights.scopes : [];
-  const taxScopes = Array.isArray(rights.taxonomyScopes) ? rights.taxonomyScopes : [];
 
   const companyIds = Array.from(new Set([
     ...(rights.companyIds || []),
@@ -1459,69 +1384,35 @@ export function getScopedMasterFilters(req) {
     scopes.filter(s => s.companyId && !s.departmentId && !s.sectionId).map(s => s.companyId)
   ));
 
-  const assetGroupIds = Array.from(new Set([
-    ...(rights.assetGroupIds || []),
-    ...taxScopes.map(s => s.assetGroupId).filter(Boolean)
-  ]));
-  const assetSubGroupIds = Array.from(new Set([
-    ...(rights.assetSubGroupIds || []),
-    ...taxScopes.map(s => s.assetSubGroupId).filter(Boolean)
-  ]));
-  const categoryIds = Array.from(new Set([
-    ...(rights.categoryIds || []),
-    ...taxScopes.map(s => s.categoryId).filter(Boolean)
-  ]));
-  const subCategoryIds = Array.from(new Set([
-    ...(rights.subCategoryIds || []),
-    ...taxScopes.map(s => s.subCategoryId).filter(Boolean)
-  ]));
-  const allowAllSubGroupsForGroupIds = Array.from(new Set(
-    taxScopes.filter(s => s.assetGroupId && !s.assetSubGroupId && !s.categoryId && !s.subCategoryId).map(s => s.assetGroupId)
-  ));
-  const allowAllCategoriesForSubGroupIds = Array.from(new Set(
-    taxScopes.filter(s => s.assetSubGroupId && !s.categoryId && !s.subCategoryId).map(s => s.assetSubGroupId)
-  ));
-  const allowAllSubCategoriesForCategoryIds = Array.from(new Set(
-    taxScopes.filter(s => s.categoryId && !s.subCategoryId).map(s => s.categoryId)
-  ));
-
-  const siteIds = Array.isArray(rights.siteIds) ? rights.siteIds : [];
-  const siteRestricted = Boolean(rights.siteRestricted);
-  const locationLevelIds = Array.isArray(rights.locationLevelIds) ? rights.locationLevelIds : [];
-  const masterScopes = (rights.masterScopes && typeof rights.masterScopes === 'object') ? rights.masterScopes : null;
-
   const hasOrgScope = scopes.length > 0 || companyIds.length > 0 || departmentIds.length > 0 || sectionIds.length > 0;
-  const hasTaxScope = taxScopes.length > 0 || assetGroupIds.length > 0 || assetSubGroupIds.length > 0 || categoryIds.length > 0 || subCategoryIds.length > 0;
-  const hasSiteScope = siteRestricted || siteIds.length > 0;
-  const hasMasterScope = Boolean(masterScopes && Object.keys(masterScopes).length > 0);
 
   return {
     isRestricted: true,
     hasOrgScope,
-    hasTaxScope,
-    hasSiteScope,
-    siteRestricted,
-    hasMasterScope,
+    hasTaxScope: false,
+    hasSiteScope: false,
+    siteRestricted: false,
+    hasMasterScope: false,
     companyIds,
     departmentIds,
     sectionIds,
     allowAllSectionsForDeptIds,
     allowAllDeptsForCompIds,
-    assetGroupIds,
-    assetSubGroupIds,
-    categoryIds,
-    subCategoryIds,
-    allowAllSubGroupsForGroupIds,
-    allowAllCategoriesForSubGroupIds,
-    allowAllSubCategoriesForCategoryIds,
-    siteIds,
-    locationLevelIds,
-    masterScopes
+    assetGroupIds: [],
+    assetSubGroupIds: [],
+    categoryIds: [],
+    subCategoryIds: [],
+    allowAllSubGroupsForGroupIds: [],
+    allowAllCategoriesForSubGroupIds: [],
+    allowAllSubCategoriesForCategoryIds: [],
+    siteIds: [],
+    locationLevelIds: [],
+    masterScopes: null
   };
 }
 
 /**
- * Checks in-memory whether an asset/record matches the user's Data Rights
+ * Checks in-memory whether an asset/record matches the user's Company -> Department -> Section Data Rights
  */
 export function matchesUserDataRights(asset, effectiveRights, tenantCompanyId = null) {
   if (!asset) return false;
@@ -1529,84 +1420,29 @@ export function matchesUserDataRights(asset, effectiveRights, tenantCompanyId = 
   if (!effectiveRights || effectiveRights.allAccess) return true;
 
   const scopes = Array.isArray(effectiveRights.scopes) ? effectiveRights.scopes : [];
-  const taxScopes = Array.isArray(effectiveRights.taxonomyScopes) ? effectiveRights.taxonomyScopes : [];
+  const compIds = effectiveRights.companyIds || [];
   const deptIds = effectiveRights.departmentIds || [];
   const secIds = effectiveRights.sectionIds || [];
-  const grpIds = effectiveRights.assetGroupIds || [];
-  const subIds = effectiveRights.assetSubGroupIds || [];
-  const catIds = effectiveRights.categoryIds || [];
-  const scatIds = effectiveRights.subCategoryIds || [];
-  const assetIds = effectiveRights.assetIds || [];
-  const siteIds = effectiveRights.siteIds || [];
-  const masterScopes = effectiveRights.masterScopes || null;
 
-  const hasOrg = scopes.length > 0 || deptIds.length > 0 || secIds.length > 0;
-  const hasTax = taxScopes.length > 0 || grpIds.length > 0 || subIds.length > 0 || catIds.length > 0 || scatIds.length > 0;
-  const hasMaster = Boolean(masterScopes && Object.values(masterScopes).some(v => Array.isArray(v) && v.length > 0));
-
-  if (!hasOrg && !hasTax && !assetIds.length && !siteIds.length && !hasMaster && !(effectiveRights.companyIds || []).length) {
+  const hasOrg = scopes.length > 0 || compIds.length > 0 || deptIds.length > 0 || secIds.length > 0;
+  if (!hasOrg) {
     return false;
   }
 
-  let orgOk = true;
-  if (hasOrg) {
-    if (scopes.length > 0) {
-      orgOk = scopes.some(s => {
-        if (s.companyId && asset.companyId && asset.companyId !== s.companyId) return false;
-        if (s.departmentId && asset.departmentId !== s.departmentId) return false;
-        if (s.sectionId && asset.costCenterId !== s.sectionId) return false;
-        return true;
-      });
-    } else {
-      const deptOk = deptIds.length === 0 || deptIds.includes(asset.departmentId);
-      const secOk = secIds.length === 0 || secIds.includes(asset.costCenterId);
-      orgOk = deptOk && secOk;
-    }
+  const assetDeptId = asset.departmentId || asset.custodian?.departmentId || null;
+  const assetSecId = asset.costCenterId || asset.sectionId || asset.custodian?.costCenterId || null;
+
+  if (scopes.length > 0) {
+    return scopes.some(s => {
+      if (s.companyId && asset.companyId && asset.companyId !== s.companyId) return false;
+      if (s.departmentId && assetDeptId !== s.departmentId) return false;
+      if (s.sectionId && assetSecId !== s.sectionId) return false;
+      return true;
+    });
   }
 
-  let taxOk = true;
-  if (hasTax) {
-    const assetSubCatId = asset.assetClassId || asset.subCategoryId;
-    const assetCatId = asset.categoryId || asset.category?.id;
-    const assetSubId = asset.category?.assetSubGroupId || asset.assetSubGroupId;
-    const assetGrpId = asset.category?.assetSubGroup?.assetGroupId || asset.assetGroupId;
-
-    if (taxScopes.length > 0) {
-      taxOk = taxScopes.some(ts => {
-        if (ts.subCategoryId) return assetSubCatId === ts.subCategoryId;
-        if (ts.categoryId) return assetCatId === ts.categoryId;
-        if (ts.assetSubGroupId) return assetSubId === ts.assetSubGroupId;
-        if (ts.assetGroupId) return assetGrpId === ts.assetGroupId;
-        return false;
-      });
-    } else {
-      const scatOk = scatIds.length === 0 || scatIds.includes(assetSubCatId);
-      const catOk = catIds.length === 0 || catIds.includes(assetCatId);
-      const subOk = subIds.length === 0 || subIds.includes(assetSubId);
-      const grpOk = grpIds.length === 0 || grpIds.includes(assetGrpId);
-      taxOk = scatOk && catOk && subOk && grpOk;
-    }
-  }
-
-  let masterOk = true;
-  if (masterScopes) {
-    if (Array.isArray(masterScopes.custodians) && !masterScopes.custodians.includes(asset.custodianId)) {
-      masterOk = false;
-    }
-    if (Array.isArray(masterScopes.manufacturers) && !masterScopes.manufacturers.includes(asset.manufacturerId)) {
-      masterOk = false;
-    }
-    if (Array.isArray(masterScopes['status-codes']) && !masterScopes['status-codes'].includes(asset.lifecycleStatus)) {
-      masterOk = false;
-    }
-  }
-
-  const assetOk = effectiveRights.assetRestricted
-    ? (assetIds.length > 0 && (assetIds.includes(asset.id) || (asset.parentAssetId && assetIds.includes(asset.parentAssetId))))
-    : (assetIds.length === 0 || assetIds.includes(asset.id) || (asset.parentAssetId && assetIds.includes(asset.parentAssetId)));
-  const siteOk = effectiveRights.siteRestricted
-    ? (siteIds.length > 0 && siteIds.includes(asset.siteId))
-    : (siteIds.length === 0 || siteIds.includes(asset.siteId));
-
-  return orgOk && taxOk && masterOk && assetOk && siteOk;
+  const compOk = compIds.length === 0 || !asset.companyId || compIds.includes(asset.companyId);
+  const deptOk = deptIds.length === 0 || deptIds.includes(assetDeptId);
+  const secOk = secIds.length === 0 || secIds.includes(assetSecId);
+  return compOk && deptOk && secOk;
 }

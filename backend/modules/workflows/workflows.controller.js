@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import prisma from '../../config/prisma.js';
 import { resolveDbUserId } from '../assets/asset.controller.js';
+import { getScopedMasterFilters } from '../admin/dataRights.service.js';
 
 export async function getDefinitions(req, res, next) {
   try {
@@ -182,19 +183,51 @@ async function formatWorkflowInstance(inst, assetMap = null, userMap = null) {
 
 async function getTenantWorkflowFilter(req) {
   const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
-  if (!tenantCompanyId) return {};
+  const orgScope = getScopedMasterFilters(req);
+  const scopeFilter = req.dataScopeFilter || {};
+  if (!tenantCompanyId && !orgScope.isRestricted) return {};
 
   try {
-    // 1. Find all users belonging to this tenant company
+    const userWhere = {
+      ...(tenantCompanyId ? { companyId: tenantCompanyId } : {})
+    };
+    if (orgScope.isRestricted) {
+      if (!orgScope.hasOrgScope) {
+        return { requestedByUserId: '__NO_DATA_ACCESS__' };
+      }
+      if (orgScope.allowAllDeptsForCompIds.length === 0) {
+        const orU = [];
+        if (orgScope.allowAllSectionsForDeptIds.length > 0) {
+          orU.push({ departmentId: { in: orgScope.allowAllSectionsForDeptIds } });
+        }
+        if (orgScope.sectionIds.length > 0) {
+          orU.push({ costCenterId: { in: orgScope.sectionIds } });
+        }
+        if (orU.length === 0 && orgScope.departmentIds.length > 0) {
+          orU.push({ departmentId: { in: orgScope.departmentIds } });
+        }
+        if (orU.length > 0) {
+          userWhere.OR = orU;
+        } else {
+          userWhere.id = '__NO_DATA_ACCESS__';
+        }
+      }
+    }
+
+    const assetWhere = Object.keys(scopeFilter).length > 0
+      ? scopeFilter
+      : (tenantCompanyId ? { companyId: tenantCompanyId } : {});
+
+    // 1. Find users belonging to permitted company / department / section
     const tenantUsers = await prisma.user.findMany({
-      where: { companyId: tenantCompanyId },
+      where: userWhere,
       select: { id: true, username: true }
     });
     const userKeys = [...new Set(tenantUsers.flatMap(u => [u.id, u.username]).filter(Boolean))];
 
-    // 2. Find all assets belonging to this tenant company
+    // 2. Find assets belonging to permitted company / department / section
     const tenantAssets = await prisma.asset.findMany({
-      where: { companyId: tenantCompanyId },
+      where: assetWhere,
       select: { id: true, assetId: true }
     });
     const assetKeys = [...new Set(tenantAssets.flatMap(a => [a.id, a.assetId]).filter(Boolean))];

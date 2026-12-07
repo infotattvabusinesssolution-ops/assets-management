@@ -18,11 +18,8 @@ function filterListByMasterScope(list, req, scopeKey) {
 
 function filterSubCategoriesByDataRights(list, req) {
   const scope = getScopedMasterFilters(req);
-  if (!scope.isRestricted) {
+  if (!scope.isRestricted || !scope.hasTaxScope) {
     return list;
-  }
-  if (!scope.hasTaxScope) {
-    return [];
   }
   const allowedSubCats = new Set(scope.subCategoryIds || []);
   const allowAllByCat = new Set(scope.allowAllSubCategoriesForCategoryIds || []);
@@ -599,10 +596,8 @@ export async function getAssetGroups(req, res, next) {
     }
 
     const masterScope = getScopedMasterFilters(req);
-    if (masterScope.isRestricted) {
-      assetGroups = masterScope.hasTaxScope
-        ? assetGroups.filter(g => masterScope.assetGroupIds.includes(g.id))
-        : [];
+    if (masterScope.isRestricted && masterScope.hasTaxScope) {
+      assetGroups = assetGroups.filter(g => masterScope.assetGroupIds.includes(g.id));
     }
 
     res.json({ success: true, assetGroups });
@@ -2100,14 +2095,12 @@ export async function getCategories(req, res, next) {
           };
         });
         const masterScope = getScopedMasterFilters(req);
-        if (masterScope.isRestricted) {
-          enriched = masterScope.hasTaxScope
-            ? enriched.filter(c =>
-                masterScope.categoryIds.includes(c.id) ||
-                (c.assetSubGroupId && masterScope.allowAllCategoriesForSubGroupIds.includes(c.assetSubGroupId)) ||
-                (c.assetGroupId && masterScope.allowAllSubGroupsForGroupIds.includes(c.assetGroupId))
-              )
-            : [];
+        if (masterScope.isRestricted && masterScope.hasTaxScope) {
+          enriched = enriched.filter(c =>
+            masterScope.categoryIds.includes(c.id) ||
+            (c.assetSubGroupId && masterScope.allowAllCategoriesForSubGroupIds.includes(c.assetSubGroupId)) ||
+            (c.assetGroupId && masterScope.allowAllSubGroupsForGroupIds.includes(c.assetGroupId))
+          );
         }
         return res.json({ success: true, categories: enriched });
       } catch (dbErr) {
@@ -2916,13 +2909,11 @@ export async function getAssetSubGroups(req, res, next) {
         });
         writeAssetSubGroupsToFile(list);
         const masterScope = getScopedMasterFilters(req);
-        const scopedList = masterScope.isRestricted
-          ? (masterScope.hasTaxScope
-              ? list.filter(sg =>
-                  masterScope.assetSubGroupIds.includes(sg.id) ||
-                  (sg.assetGroupId && masterScope.allowAllSubGroupsForGroupIds.includes(sg.assetGroupId))
-                )
-              : [])
+        const scopedList = (masterScope.isRestricted && masterScope.hasTaxScope)
+          ? list.filter(sg =>
+              masterScope.assetSubGroupIds.includes(sg.id) ||
+              (sg.assetGroupId && masterScope.allowAllSubGroupsForGroupIds.includes(sg.assetGroupId))
+            )
           : list;
         return res.json({ success: true, assetSubGroups: scopedList, assetClasses: scopedList });
       } catch (dbErr) {
@@ -5160,20 +5151,24 @@ export async function getEmployees(req, res, next) {
       where.companyId = tenantCompanyId;
     }
     const masterScope = getScopedMasterFilters(req);
-    if (masterScope.isRestricted && masterScope.hasOrgScope && masterScope.allowAllDeptsForCompIds.length === 0) {
-      const orEmp = [];
-      if (masterScope.allowAllSectionsForDeptIds.length > 0) {
-        orEmp.push({ departmentId: { in: masterScope.allowAllSectionsForDeptIds } });
+    if (masterScope.isRestricted) {
+      if (!masterScope.hasOrgScope) {
+        where.id = '__no_data_access__';
+      } else if (masterScope.allowAllDeptsForCompIds.length === 0) {
+        const orEmp = [];
+        if (masterScope.allowAllSectionsForDeptIds.length > 0) {
+          orEmp.push({ departmentId: { in: masterScope.allowAllSectionsForDeptIds } });
+        }
+        if (masterScope.sectionIds.length > 0) {
+          orEmp.push({ costCenterId: { in: masterScope.sectionIds } });
+        }
+        if (orEmp.length === 0 && masterScope.departmentIds.length > 0) {
+          orEmp.push({ departmentId: { in: masterScope.departmentIds } });
+        }
+        if (orEmp.length === 1) Object.assign(where, orEmp[0]);
+        else if (orEmp.length > 1) where.AND = [...(where.AND || []), { OR: orEmp }];
+        else where.id = '__no_data_access__';
       }
-      if (masterScope.sectionIds.length > 0) {
-        orEmp.push({ costCenterId: { in: masterScope.sectionIds } });
-      }
-      if (orEmp.length === 0 && masterScope.departmentIds.length > 0) {
-        orEmp.push({ departmentId: { in: masterScope.departmentIds } });
-      }
-      if (orEmp.length === 1) Object.assign(where, orEmp[0]);
-      else if (orEmp.length > 1) where.AND = [...(where.AND || []), { OR: orEmp }];
-      else where.id = '__no_data_access__';
     }
     if (isDbConnected()) {
       try {

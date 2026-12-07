@@ -3,23 +3,60 @@ import { ReceivingService } from './receiving.service.js';
 import { listPurchaseOrders, findPurchaseOrder, storePurchaseOrder, listSuppliers } from './receiving.live.js';
 import { getScopedMasterFilters } from '../admin/dataRights.service.js';
 
+function parseLineAssetIds(value) {
+  if (Array.isArray(value)) return value.filter(Boolean).map(String);
+  if (!value) return [];
+  try {
+    const parsed = JSON.parse(value);
+    return Array.isArray(parsed) ? parsed.filter(Boolean).map(String) : (parsed ? [String(parsed)] : []);
+  } catch (_) {
+    return String(value).split(',').map(s => s.trim()).filter(Boolean);
+  }
+}
+
+async function filterReceiptsByOrgScope(receipts, req) {
+  const orgScope = getScopedMasterFilters(req);
+  if (!orgScope.isRestricted) return receipts;
+  if (!orgScope.hasOrgScope) return [];
+  if (orgScope.allowAllDeptsForCompIds.length > 0) {
+    return receipts.filter(r => !r.companyId || orgScope.allowAllDeptsForCompIds.includes(r.companyId));
+  }
+
+  const scopeFilter = req.dataScopeFilter || {};
+  const [scopedAssets, scopedUsers] = await Promise.all([
+    prisma.asset.findMany({ where: scopeFilter, select: { id: true } }).catch(() => []),
+    prisma.user.findMany({
+      where: {
+        ...(req.tenantCompanyId ? { companyId: req.tenantCompanyId } : {}),
+        OR: [
+          ...(orgScope.allowAllSectionsForDeptIds.length > 0 ? [{ departmentId: { in: orgScope.allowAllSectionsForDeptIds } }] : []),
+          ...(orgScope.sectionIds.length > 0 ? [{ costCenterId: { in: orgScope.sectionIds } }] : []),
+          ...(orgScope.departmentIds.length > 0 && orgScope.sectionIds.length === 0 ? [{ departmentId: { in: orgScope.departmentIds } }] : [])
+        ]
+      },
+      select: { id: true, username: true }
+    }).catch(() => [])
+  ]);
+
+  const allowedAssetIds = new Set(scopedAssets.map(a => a.id));
+  const allowedUserKeys = new Set(scopedUsers.flatMap(u => [u.id, u.username]).filter(Boolean));
+
+  return (receipts || []).filter(r => {
+    const lineAssetIds = (r.lineItems || []).flatMap(li => parseLineAssetIds(li.createdAssetIds));
+    if (lineAssetIds.length > 0) {
+      return lineAssetIds.some(aid => allowedAssetIds.has(aid));
+    }
+    return r.receivedByUserId ? allowedUserKeys.has(r.receivedByUserId) : false;
+  });
+}
+
 export async function getReceipts(req, res, next) {
   try {
     const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
-    const taxScope = getScopedMasterFilters(req);
     const where = {
       status: { not: 'PURCHASE_ORDER' },
       ...(tenantCompanyId ? { companyId: tenantCompanyId } : {})
     };
-    if (taxScope.isRestricted && taxScope.hasTaxScope) {
-      if (taxScope.categoryIds.length > 0 && !taxScope.allowAllCategoriesForSubGroupIds.length && !taxScope.allowAllSubGroupsForGroupIds.length) {
-        where.lineItems = { some: { categoryId: { in: taxScope.categoryIds } } };
-      } else if (taxScope.assetSubGroupIds.length > 0 && !taxScope.allowAllSubGroupsForGroupIds.length) {
-        where.lineItems = { some: { category: { assetSubGroupId: { in: taxScope.assetSubGroupIds } } } };
-      } else if (taxScope.assetGroupIds.length > 0) {
-        where.lineItems = { some: { category: { assetSubGroup: { assetGroupId: { in: taxScope.assetGroupIds } } } } };
-      }
-    }
     const receipts = await prisma.receipt.findMany({
       where,
       include: {
@@ -32,7 +69,8 @@ export async function getReceipts(req, res, next) {
       orderBy: { createdAt: 'desc' }
     });
 
-    res.json({ success: true, receipts });
+    const scopedReceipts = await filterReceiptsByOrgScope(receipts, req);
+    res.json({ success: true, receipts: scopedReceipts });
   } catch (err) {
     // If DB offline, fallback to ReceivingService mock history
     try {
@@ -47,15 +85,15 @@ export async function getReceipts(req, res, next) {
 export async function getReceivingStats(req, res, next) {
   try {
     const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
-    const where = {
-      status: { not: 'PURCHASE_ORDER' },
-      ...(tenantCompanyId ? { companyId: tenantCompanyId } : {})
-    };
-    const totalReceipts = await prisma.receipt.count({ where });
-    const receipts = await prisma.receipt.findMany({
-      where,
+    const rawReceipts = await prisma.receipt.findMany({
+      where: {
+        status: { not: 'PURCHASE_ORDER' },
+        ...(tenantCompanyId ? { companyId: tenantCompanyId } : {})
+      },
       include: { lineItems: true }
     });
+    const receipts = await filterReceiptsByOrgScope(rawReceipts, req);
+    const totalReceipts = receipts.length;
 
     let totalUnitsReceived = 0;
     let totalPoValuation = 0;
@@ -94,8 +132,14 @@ export async function getReceivingStats(req, res, next) {
 export async function getReceiptById(req, res, next) {
   try {
     const { id } = req.params;
+    const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
     const receipt = await prisma.receipt.findFirst({
-      where: { OR: [{ id }, { receiptNumber: id }] },
+      where: {
+        AND: [
+          { OR: [{ id }, { receiptNumber: id }] },
+          ...(tenantCompanyId ? [{ companyId: tenantCompanyId }] : [])
+        ]
+      },
       include: {
         company: true,
         site: true,
@@ -105,15 +149,19 @@ export async function getReceiptById(req, res, next) {
       }
     });
 
-    if (!receipt) {
-      const fallback = await ReceivingService.getHistoryDetail(id);
-      if (fallback) return res.json({ success: true, receipt: fallback });
-      return res.status(404).json({ success: false, message: 'Receipt not found' });
+    if (receipt) {
+      const scoped = await filterReceiptsByOrgScope([receipt], req);
+      if (scoped.length === 0) {
+        return res.status(403).json({ success: false, message: 'Access denied to this receipt under your organizational data rights.' });
+      }
+      return res.json({ success: true, receipt });
     }
 
-    res.json({ success: true, receipt });
+    const fallback = await ReceivingService.getHistoryDetail(id, req.user?.id, req.user, req.dataScopeFilter, req.userDataRights);
+    if (fallback) return res.json({ success: true, receipt: fallback });
+    return res.status(404).json({ success: false, message: 'Receipt not found' });
   } catch (err) {
-    const fallback = await ReceivingService.getHistoryDetail(req.params.id, req.user?.id, req.user);
+    const fallback = await ReceivingService.getHistoryDetail(req.params.id, req.user?.id, req.user, req.dataScopeFilter, req.userDataRights);
     if (fallback) return res.json({ success: true, receipt: fallback });
     next(err);
   }
@@ -232,7 +280,7 @@ export async function deleteDraft(req, res, next) {
 
 export async function getReceivingHistory(req, res, next) {
   try {
-    const result = await ReceivingService.getHistoryPage(req.query, req.user?.id, req.user);
+    const result = await ReceivingService.getHistoryPage(req.query, req.user?.id, req.user, req.dataScopeFilter, req.userDataRights);
     res.json({ success: true, history: result.records, receipts: result.records, pagination: { total: result.total, page: result.page, pageSize: result.pageSize, totalPages: result.totalPages } });
   } catch (err) { next(err); }
 }

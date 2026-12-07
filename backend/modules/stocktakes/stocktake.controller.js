@@ -7,7 +7,15 @@ export async function getCampaigns(req, res, next) {
     try {
       if (prisma.stocktakeCampaign) {
         const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
+        const scopeFilter = req.dataScopeFilter || {};
+        const isOrgRestricted = Boolean(req.userDataRights && !req.userDataRights.allAccess);
         const where = tenantCompanyId ? { companyId: tenantCompanyId } : {};
+        if (isOrgRestricted) {
+          where.OR = [
+            { expectedAssets: { some: { asset: scopeFilter } } },
+            ...(req.user?.id ? [{ totalExpected: 0, createdByUserId: req.user.id }] : [])
+          ];
+        }
         campaigns = await prisma.stocktakeCampaign.findMany({
           where,
           orderBy: { createdAt: 'desc' }

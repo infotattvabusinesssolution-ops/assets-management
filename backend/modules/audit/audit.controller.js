@@ -1,4 +1,43 @@
 import prisma from '../../config/prisma.js';
+import { getScopedMasterFilters } from '../admin/dataRights.service.js';
+
+async function getScopedAuditWhere(req) {
+  const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
+  const orgScope = getScopedMasterFilters(req);
+  if (!tenantCompanyId && !orgScope.isRestricted) return {};
+
+  const userWhere = {
+    ...(tenantCompanyId ? { companyId: tenantCompanyId } : {})
+  };
+  if (orgScope.isRestricted) {
+    if (!orgScope.hasOrgScope) {
+      return { userId: '__NO_DATA_ACCESS__' };
+    }
+    if (orgScope.allowAllDeptsForCompIds.length === 0) {
+      const orU = [];
+      if (orgScope.allowAllSectionsForDeptIds.length > 0) {
+        orU.push({ departmentId: { in: orgScope.allowAllSectionsForDeptIds } });
+      }
+      if (orgScope.sectionIds.length > 0) {
+        orU.push({ costCenterId: { in: orgScope.sectionIds } });
+      }
+      if (orU.length === 0 && orgScope.departmentIds.length > 0) {
+        orU.push({ departmentId: { in: orgScope.departmentIds } });
+      }
+      if (orU.length > 0) userWhere.OR = orU;
+      else return { userId: '__NO_DATA_ACCESS__' };
+    }
+  }
+
+  const scopedUsers = await prisma.user.findMany({
+    where: userWhere,
+    select: { id: true }
+  }).catch(() => []);
+  const allowedUserIds = scopedUsers.map(u => u.id);
+  return {
+    userId: { in: allowedUserIds.length > 0 ? allowedUserIds : ['__NO_DATA_ACCESS__'] }
+  };
+}
 
 /**
  * GET /api/v1/audit/logs or /api/v1/audit
@@ -20,7 +59,8 @@ export async function getAuditLogs(req, res) {
     const pageNum = Math.max(1, Number(page) || 1);
     const limitNum = Math.max(1, Number(limit) || 20);
 
-    const where = {};
+    const tenantAuditScope = await getScopedAuditWhere(req);
+    const where = { ...tenantAuditScope };
 
     if (mod && mod !== 'All' && mod !== 'All Modules') {
       where.entityType = { contains: mod };
@@ -123,11 +163,17 @@ export async function getAuditLogById(req, res) {
     const { id } = req.params;
     const cleanId = id.replace(/^LOG-/, '');
 
+    const tenantAuditScope = await getScopedAuditWhere(req);
     const evt = await prisma.auditEvent.findFirst({
       where: {
-        OR: [
-          { id: cleanId },
-          { id: id }
+        AND: [
+          tenantAuditScope,
+          {
+            OR: [
+              { id: cleanId },
+              { id: id }
+            ]
+          }
         ]
       },
       include: {

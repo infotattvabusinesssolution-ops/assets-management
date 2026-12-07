@@ -1,3 +1,5 @@
+import prisma from '../../config/prisma.js';
+import { isSqlServerConnected } from '../../config/db.js';
 import {
   getHierarchyData,
   getDataRightsForTarget,
@@ -58,11 +60,39 @@ export async function getDataRights(req, res) {
       moduleScopes: null
     };
 
+    let effectiveRights = rights;
+    let effectiveSource = rights ? targetType : 'default';
+
+    if (!rights && targetType === 'user') {
+      try {
+        let targetUser = null;
+        if (isSqlServerConnected) {
+          targetUser = await prisma.user.findFirst({
+            where: { OR: [{ id: targetId }, { username: targetId }] },
+            include: { role: true }
+          });
+        }
+        if (targetUser) {
+          const roleId = targetUser.roleId || targetUser.role?.id;
+          const roleCode = targetUser.role?.code;
+          const roleRights =
+            (roleId ? await getDataRightsForTarget('role', roleId) : null) ||
+            (roleCode ? await getDataRightsForTarget('role', roleCode) : null);
+          if (roleRights) {
+            effectiveRights = roleRights;
+            effectiveSource = 'role';
+          }
+        }
+      } catch (_) {}
+    }
+
     res.json({
       success: true,
       targetType,
       targetId,
       dataRights: rights || fallback,
+      effectiveDataRights: effectiveRights || fallback,
+      effectiveSource,
       isConfigured: Boolean(rights)
     });
   } catch (err) {
