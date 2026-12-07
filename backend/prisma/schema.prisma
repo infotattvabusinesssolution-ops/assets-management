@@ -207,7 +207,7 @@ model Site {
 model Employee {
   id            String   @id @default(uuid())
   legacyMongoId String?
-  employeeCode  String   @unique
+  employeeCode  String
   fullName      String
   email         String
   phone         String?
@@ -233,6 +233,7 @@ model Employee {
   transfersTo    AssetTransfer[]        @relation("TransferToCustodian")
   stocktakeObs   StocktakeObservation[]
 
+  @@unique([companyId, employeeCode])
   @@map("employees")
 }
 
@@ -242,7 +243,7 @@ model Employee {
 
 model AssetGroup {
   id             String          @id @default(uuid())
-  code           String          @unique
+  code           String
   name           String
   description    String?
   assetType      String          @default("Both")
@@ -254,6 +255,7 @@ model AssetGroup {
   company        Company?        @relation(fields: [companyId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   assetSubGroups AssetSubGroup[]
 
+  @@unique([companyId, code])
   @@map("asset_groups")
 }
 
@@ -274,7 +276,7 @@ model AssetType {
 
 model UnitOfMeasure {
   id          String   @id @default(uuid())
-  code        String   @unique
+  code        String
   name        String
   symbol      String?
   category    String?
@@ -286,6 +288,7 @@ model UnitOfMeasure {
 
   company     Company? @relation(fields: [companyId], references: [id], onDelete: NoAction, onUpdate: NoAction)
 
+  @@unique([companyId, code])
   @@map("units_of_measure")
 }
 
@@ -326,7 +329,7 @@ model LocationType {
 
 model AssetCondition {
   id          String   @id @default(uuid())
-  code        String   @unique
+  code        String
   name        String
   description String?
   active      Boolean  @default(true)
@@ -336,13 +339,14 @@ model AssetCondition {
 
   company     Company? @relation(fields: [companyId], references: [id], onDelete: NoAction, onUpdate: NoAction)
 
+  @@unique([companyId, code])
   @@map("asset_conditions")
 }
 
 model Category {
   id                            String             @id @default(uuid())
   legacyMongoId                 String?
-  code                          String             @unique
+  code                          String
   name                          String
   description                   String?
   assetSubGroupId               String?            @db.NVarChar(100)
@@ -364,12 +368,13 @@ model Category {
   customFields     CustomFieldDefinition[]
   receiptLineItems ReceiptLineItem[]
 
+  @@unique([companyId, code])
   @@map("categories")
 }
 
 model AssetSubGroup {
   id             String      @id @default(uuid())
-  code           String      @unique
+  code           String
   name           String
   assetGroupId   String?
   assetGroupName String?
@@ -385,12 +390,13 @@ model AssetSubGroup {
   assetGroup     AssetGroup? @relation(fields: [assetGroupId], references: [id], onDelete: SetNull, onUpdate: NoAction)
   categories     Category[]
 
+  @@unique([companyId, code])
   @@map("asset_sub_groups")
 }
 
 model SubCategory {
   id                String    @id @default(uuid())
-  code              String    @unique
+  code              String
   name              String
   categoryId        String?
   categoryName      String?
@@ -411,13 +417,14 @@ model SubCategory {
   company           Company?  @relation(fields: [companyId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   category          Category? @relation(fields: [categoryId], references: [id], onDelete: SetNull, onUpdate: NoAction)
 
+  @@unique([companyId, code])
   @@map("sub_categories")
 }
 
 model Manufacturer {
   id             String   @id @default(uuid())
   legacyMongoId  String?
-  name           String   @unique
+  name           String
   supportContact String?
   website        String?
   companyId      String?
@@ -430,12 +437,13 @@ model Manufacturer {
   assets Asset[]
   brands Brand[]
 
+  @@unique([companyId, name])
   @@map("manufacturers")
 }
 
 model Brand {
   id               String        @id @default(uuid())
-  code             String        @unique
+  code             String
   name             String
   manufacturerId   String?       @db.NVarChar(1000)
   manufacturerName String?       @db.NVarChar(200)
@@ -448,6 +456,7 @@ model Brand {
   company          Company?      @relation(fields: [companyId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   manufacturer     Manufacturer? @relation(fields: [manufacturerId], references: [id], onDelete: SetNull, onUpdate: NoAction)
 
+  @@unique([companyId, code])
   @@map("brands")
 }
 
@@ -1033,7 +1042,7 @@ model MaintenancePlanRun {
 
 model ServiceProvider {
   id                    String @id @default(uuid()) @db.NVarChar(36)
-  providerCode          String @unique @db.NVarChar(50)
+  providerCode          String @db.NVarChar(50)
   providerName          String @db.NVarChar(300)
   providerType          String @default("SERVICE_PROVIDER")
   status                String @default("DRAFT")
@@ -1066,6 +1075,7 @@ model ServiceProvider {
   certifications        ProviderCertification[]
   documents             ProviderDocument[]
   notes                 ProviderNote[]
+  @@unique([companyId, providerCode])
   @@map("service_providers")
 }
 

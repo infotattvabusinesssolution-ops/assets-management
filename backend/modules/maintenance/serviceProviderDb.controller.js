@@ -139,7 +139,7 @@ export async function createServiceProvider(req, res, next) {
     if (parsed.error) return fail(res, parsed.error);
     if (await prisma.serviceProvider.findFirst({ where: { providerName: parsed.data.providerName, ...scope(req) } })) return fail(res, 'A provider with this name already exists.', 409);
     const requestedCode = trim(req.body.providerCode);
-    if (requestedCode && await prisma.serviceProvider.findUnique({ where: { providerCode: requestedCode } })) return fail(res, 'Provider code already exists.', 409);
+    if (requestedCode && await prisma.serviceProvider.findFirst({ where: { providerCode: requestedCode, ...scope(req) } })) return fail(res, 'Provider code already exists.', 409);
     const finalCode = requestedCode || 'SP-' + new Date().getUTCFullYear() + '-' + randomUUID().slice(0, 8).toUpperCase();
     const finalCompanyId = parsed.data.companyId || scope(req).companyId || req.user?.companyId || null;
 
@@ -182,7 +182,7 @@ export async function updateServiceProvider(req, res, next) {
     if (await prisma.serviceProvider.findFirst({ where: { providerName: parsed.data.providerName, id: { not: old.id }, ...scope(req) } })) return fail(res, 'A provider with this name already exists.', 409);
     const requestedCode = trim(req.body.providerCode) || old.providerCode;
     if (!requestedCode) return fail(res, 'Provider code is required.');
-    if (requestedCode !== old.providerCode && await prisma.serviceProvider.findUnique({ where: { providerCode: requestedCode } })) return fail(res, 'Provider code already exists.', 409);
+    if (requestedCode !== old.providerCode && await prisma.serviceProvider.findFirst({ where: { providerCode: requestedCode, id: { not: old.id }, ...scope(req) } })) return fail(res, 'Provider code already exists.', 409);
 
     const targetCompanyId = parsed.data.companyId !== undefined ? parsed.data.companyId : old.companyId;
     if (targetCompanyId) {

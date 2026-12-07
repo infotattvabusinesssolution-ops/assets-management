@@ -126,6 +126,14 @@ function getCodeColumnForTable(table) {
   return 'code';
 }
 
+const COMPANY_SCOPED_MASTER_TABLES = new Set([
+  'sections', 'departments', 'sites', 'employees',
+  'asset_groups', 'asset_sub_groups', 'categories', 'sub_categories',
+  'brands', 'units_of_measure', 'asset_conditions', 'disposal_statuses',
+  'item_masters', 'location_level_1', 'location_level_2', 'location_level_3', 'location_level_4',
+  'service_providers', 'manufacturers'
+]);
+
 export async function generateAutoCode(entityKey, fallbackSeed = '', existingList = [], dbTable = null, companyId = null) {
   const cleanPrefix = getPrefixForEntity(entityKey);
   const resolvedTable = (dbTable === 'cost_centers' || dbTable === 'cost_center') ? 'sections' : dbTable;
@@ -148,23 +156,25 @@ export async function generateAutoCode(entityKey, fallbackSeed = '', existingLis
     }
   };
 
-  // 1. Ingest existing codes from in-memory / file cache list
+  // 1. Ingest existing codes from in-memory / file cache list (scoped to company when provided)
   if (Array.isArray(existingList)) {
     for (const item of existingList) {
       if (!item) continue;
+      if (companyId && item.companyId !== undefined && item.companyId !== companyId) continue;
       const c = item.code || item.itemCode || item.employeeCode || item.providerCode || item.modelNumber || item.name;
       recordCode(c);
     }
   }
 
+  const isCompanyScoped = COMPANY_SCOPED_MASTER_TABLES.has(resolvedTable);
+  const companyFilter = (isCompanyScoped && companyId)
+    ? `AND companyId = '${String(companyId).replace(/'/g, "''")}'`
+    : '';
+
   // 2. Ingest existing codes from SQL database table
   if (resolvedTable && codeCol && isDbConnected()) {
     try {
       const sanitizedPrefix = cleanPrefix.replace(/'/g, "''").toUpperCase();
-      const isCompanyScoped = ['sections', 'departments', 'sites', 'employees'].includes(resolvedTable);
-      const companyFilter = (isCompanyScoped && companyId)
-        ? `AND (companyId = '${companyId.replace(/'/g, "''")}' OR companyId IS NULL)`
-        : '';
       const rows = await prisma.$queryRawUnsafe(
         `SELECT UPPER(${codeCol}) AS c FROM ${resolvedTable} WHERE ${codeCol} IS NOT NULL AND UPPER(${codeCol}) LIKE '${sanitizedPrefix}%' ${companyFilter}`
       );
@@ -193,10 +203,6 @@ export async function generateAutoCode(entityKey, fallbackSeed = '', existingLis
     try {
       let isColliding = true;
       let checkAttempts = 0;
-      const isCompanyScoped = ['sections', 'departments', 'sites', 'employees'].includes(resolvedTable);
-      const companyFilter = (isCompanyScoped && companyId)
-        ? `AND (companyId = '${companyId.replace(/'/g, "''")}' OR companyId IS NULL)`
-        : '';
       while (isColliding && checkAttempts < 50) {
         checkAttempts++;
         const checkSql = `SELECT TOP 1 1 as ex FROM ${resolvedTable} WHERE UPPER(${codeCol}) = '${candidate.replace(/'/g, "''").toUpperCase()}' ${companyFilter}`;
@@ -251,6 +257,7 @@ export async function getGuaranteedUniqueCode({
     const target = cd.toUpperCase();
     return existingList.some(item => {
       if (!item) return false;
+      if (companyId && item.companyId !== undefined && item.companyId !== companyId) return false;
       const c = item.code || item.itemCode || item.employeeCode || item.providerCode || item.modelNumber || item.name;
       return typeof c === 'string' && c.trim().toUpperCase() === target;
     });
@@ -259,9 +266,9 @@ export async function getGuaranteedUniqueCode({
   const isCodeTakenInDb = async (cd) => {
     if (!resolvedTable || !codeCol || !isDbConnected()) return false;
     try {
-      const isCompanyScoped = ['sections', 'departments', 'sites', 'employees'].includes(resolvedTable);
+      const isCompanyScoped = COMPANY_SCOPED_MASTER_TABLES.has(resolvedTable);
       const companyFilter = (isCompanyScoped && companyId)
-        ? `AND (companyId = '${companyId.replace(/'/g, "''")}' OR companyId IS NULL)`
+        ? `AND companyId = '${String(companyId).replace(/'/g, "''")}'`
         : '';
       const checkSql = `SELECT TOP 1 1 as ex FROM ${resolvedTable} WHERE UPPER(${codeCol}) = '${cd.replace(/'/g, "''").toUpperCase()}' ${companyFilter}`;
       const rows = await prisma.$queryRawUnsafe(checkSql);
@@ -613,22 +620,28 @@ export async function createAssetGroup(req, res, next) {
     }
     const cleanName = name.trim();
 
+    const tenantAssetGroups = tenantCompanyId
+      ? memoryAssetGroups.filter(g => g.companyId === tenantCompanyId)
+      : memoryAssetGroups;
+
     const { code: cleanCode, isAuto } = await getGuaranteedUniqueCode({
       entityKey: 'asset_group',
       providedCode: code,
       name: cleanName,
-      existingList: memoryAssetGroups,
-      dbTable: 'asset_groups'
+      existingList: tenantAssetGroups,
+      dbTable: 'asset_groups',
+      companyId: tenantCompanyId
     });
 
     // Check duplicate code only if user manually specified a code
     if (!isAuto) {
-      if (memoryAssetGroups.some(g => (g.code || '').toUpperCase() === cleanCode)) {
+      if (tenantAssetGroups.some(g => (g.code || '').toUpperCase() === cleanCode)) {
         return res.status(409).json({ success: false, message: `Asset Group code "${cleanCode}" already exists. Duplicate codes are not allowed.` });
       }
       if (isDbConnected()) {
         try {
-          const dupCode = await prisma.$queryRawUnsafe(`SELECT TOP 1 id FROM asset_groups WHERE UPPER(code) = '${cleanCode.replace(/'/g, "''")}'`);
+          const codeTenantFilter = tenantCompanyId ? `AND companyId = '${String(tenantCompanyId).replace(/'/g, "''")}'` : '';
+          const dupCode = await prisma.$queryRawUnsafe(`SELECT TOP 1 id FROM asset_groups WHERE UPPER(code) = '${cleanCode.replace(/'/g, "''")}' ${codeTenantFilter}`);
           if (Array.isArray(dupCode) && dupCode.length > 0) {
             return res.status(409).json({ success: false, message: `Asset Group with code "${cleanCode}" already exists.` });
           }
@@ -638,7 +651,7 @@ export async function createAssetGroup(req, res, next) {
       }
     }
 
-    if (memoryAssetGroups.some(g => (g.name || '').toLowerCase() === cleanName.toLowerCase())) {
+    if (tenantAssetGroups.some(g => (g.name || '').toLowerCase() === cleanName.toLowerCase())) {
       return res.status(409).json({ success: false, message: `Asset Group name "${cleanName}" already exists. Duplicate names are not allowed.` });
     }
 
@@ -730,18 +743,23 @@ export async function updateAssetGroup(req, res, next) {
     const cleanType = assetType || 'Both';
     const cleanDesc = description ? `'${description.replace(/'/g, "''")}'` : 'NULL';
 
-    if (cleanCode && memoryAssetGroups.some(g => g.id !== id && (g.code || '').toUpperCase() === cleanCode)) {
+    const tenantAssetGroups = tenantCompanyId
+      ? memoryAssetGroups.filter(g => g.companyId === tenantCompanyId)
+      : memoryAssetGroups;
+
+    if (cleanCode && tenantAssetGroups.some(g => g.id !== id && (g.code || '').toUpperCase() === cleanCode)) {
       return res.status(409).json({ success: false, message: `Asset Group code "${cleanCode}" already exists. Duplicate codes are not allowed.` });
     }
-    if (cleanName && memoryAssetGroups.some(g => g.id !== id && (g.name || '').toLowerCase() === cleanName.toLowerCase())) {
+    if (cleanName && tenantAssetGroups.some(g => g.id !== id && (g.name || '').toLowerCase() === cleanName.toLowerCase())) {
       return res.status(409).json({ success: false, message: `Asset Group name "${cleanName}" already exists. Duplicate names are not allowed.` });
     }
 
     if (isDbConnected() && (cleanCode || cleanName)) {
       try {
         if (cleanCode) {
+          const codeTenantFilter = tenantCompanyId ? `AND companyId = '${String(tenantCompanyId).replace(/'/g, "''")}'` : '';
           const dupCode = await prisma.$queryRawUnsafe(
-            `SELECT id FROM asset_groups WHERE id != '${id.replace(/'/g, "''")}' AND UPPER(code) = '${cleanCode.replace(/'/g, "''")}'`
+            `SELECT id FROM asset_groups WHERE id != '${id.replace(/'/g, "''")}' AND UPPER(code) = '${cleanCode.replace(/'/g, "''")}' ${codeTenantFilter}`
           );
           if (Array.isArray(dupCode) && dupCode.length > 0) {
             return res.status(409).json({ success: false, message: `Another Asset Group with code "${cleanCode}" already exists.` });
@@ -1556,9 +1574,9 @@ export async function createSite(req, res, next) {
 
     if (isDbConnected()) {
       try {
-        const tenantFilter = targetCompanyId ? `AND (companyId = '${targetCompanyId}' OR companyId IS NULL)` : '';
+        const tenantFilter = targetCompanyId ? `AND companyId = '${targetCompanyId}'` : '';
         if (cleanCode) {
-          const dupCode = await prisma.$queryRawUnsafe(`SELECT id FROM sites WHERE UPPER(code) = '${cleanCode.replace(/'/g, "''")}'`);
+          const dupCode = await prisma.$queryRawUnsafe(`SELECT id FROM sites WHERE UPPER(code) = '${cleanCode.replace(/'/g, "''")}' ${tenantFilter}`);
           if (Array.isArray(dupCode) && dupCode.length > 0) {
             return res.status(409).json({ success: false, message: `Duplicate Error: Location with code "${cleanCode}" already exists.` });
           }
@@ -2124,12 +2142,14 @@ export async function createCategory(req, res, next) {
       return res.status(400).json({ success: false, message: 'Category Name is required.' });
     }
     const cleanName = name.trim();
+    const tenantCompanyId = req.tenantCompanyId || req.body.companyId || req.user?.companyId;
     const { code: cleanCode, isAuto } = await getGuaranteedUniqueCode({
       entityKey: 'category',
       providedCode: code,
       name: cleanName,
       existingList: [],
-      dbTable: 'categories'
+      dbTable: 'categories',
+      companyId: tenantCompanyId
     });
     const classFromDesc = (description || '').match(/\[class:([^\]]+)\]/)?.[1];
     const targetSubGroupName = (className || subGroupName || classFromDesc || '').trim();
@@ -2185,8 +2205,9 @@ export async function createCategory(req, res, next) {
         }
 
         const tenantFilter = tenantCompanyId ? `AND (companyId = '${tenantCompanyId.replace(/'/g, "''")}' OR companyId IS NULL)` : '';
+        const strictCodeFilter = tenantCompanyId ? `AND companyId = '${tenantCompanyId.replace(/'/g, "''")}'` : '';
         if (!isAuto && cleanCode) {
-          const dupCode = await prisma.$queryRawUnsafe(`SELECT TOP 1 id FROM categories WHERE UPPER(code) = '${cleanCode.replace(/'/g, "''")}'`);
+          const dupCode = await prisma.$queryRawUnsafe(`SELECT TOP 1 id FROM categories WHERE UPPER(code) = '${cleanCode.replace(/'/g, "''")}' ${strictCodeFilter}`);
           if (Array.isArray(dupCode) && dupCode.length > 0) {
             return res.status(409).json({ success: false, message: `Category with code "${cleanCode}" already exists.` });
           }
@@ -2205,7 +2226,6 @@ export async function createCategory(req, res, next) {
 
     const id = crypto.randomUUID();
     const isAct = active !== undefined ? (Boolean(active) ? 1 : 0) : (status ? (status === 'Active' ? 1 : 0) : 1);
-    const tenantCompanyId = req.tenantCompanyId || req.body.companyId || req.user?.companyId;
     const cleanCompany = tenantCompanyId ? `'${tenantCompanyId.replace(/'/g, "''")}'` : 'NULL';
     const cleanDesc = description ? `'${description.replace(/'/g, "''")}'` : 'NULL';
     const cleanDeprec = depreciationMethod ? `'${depreciationMethod.replace(/'/g, "''")}'` : "'STRAIGHT_LINE'";
@@ -2365,8 +2385,9 @@ export async function updateCategory(req, res, next) {
         }
 
         const tenantFilter = tenantCompanyId ? `AND (companyId = '${tenantCompanyId.replace(/'/g, "''")}' OR companyId IS NULL)` : '';
+        const strictCodeFilter = tenantCompanyId ? `AND companyId = '${tenantCompanyId.replace(/'/g, "''")}'` : '';
         if (cleanCode) {
-          const dupCode = await prisma.$queryRawUnsafe(`SELECT TOP 1 id FROM categories WHERE id != '${id.replace(/'/g, "''")}' AND UPPER(code) = '${cleanCode.replace(/'/g, "''")}'`);
+          const dupCode = await prisma.$queryRawUnsafe(`SELECT TOP 1 id FROM categories WHERE id != '${id.replace(/'/g, "''")}' AND UPPER(code) = '${cleanCode.replace(/'/g, "''")}' ${strictCodeFilter}`);
           if (Array.isArray(dupCode) && dupCode.length > 0) {
             return res.status(409).json({ success: false, message: `Another category with code "${cleanCode}" already exists.` });
           }
@@ -2798,7 +2819,8 @@ async function ensureAssetSubGroupsTable() {
       IF NOT EXISTS (SELECT * FROM sysobjects WHERE name='asset_sub_groups' and xtype='U')
       CREATE TABLE asset_sub_groups (
         id NVARCHAR(100) PRIMARY KEY,
-        code NVARCHAR(50) NOT NULL UNIQUE,
+        companyId NVARCHAR(100) NULL,
+        code NVARCHAR(50) NOT NULL,
         name NVARCHAR(100) NOT NULL,
         assetGroupId NVARCHAR(36) NULL,
         assetGroupName NVARCHAR(200) NULL,
@@ -2808,6 +2830,7 @@ async function ensureAssetSubGroupsTable() {
         active BIT DEFAULT 1,
         createdAt DATETIME DEFAULT CURRENT_TIMESTAMP,
         updatedAt DATETIME DEFAULT CURRENT_TIMESTAMP,
+        CONSTRAINT UQ_asset_sub_groups_company_code UNIQUE (companyId, code),
         CONSTRAINT FK_asset_sub_groups_asset_groups FOREIGN KEY (assetGroupId) REFERENCES asset_groups(id) ON DELETE SET NULL
       );
     `);
@@ -2944,12 +2967,18 @@ export async function createAssetSubGroup(req, res, next) {
       return res.status(400).json({ success: false, message: 'Asset Sub Group Name is required.' });
     }
     const cleanName = name.trim();
+    const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
+    const currentAllSubGroups = readAssetSubGroupsFromFile();
+    const currentTenantSubGroups = tenantCompanyId
+      ? currentAllSubGroups.filter(sg => sg.companyId === tenantCompanyId)
+      : currentAllSubGroups;
     const { code: cleanCode, isAuto } = await getGuaranteedUniqueCode({
       entityKey: 'asset_sub_group',
       providedCode: code,
       name: cleanName,
-      existingList: readAssetSubGroupsFromFile(),
-      dbTable: 'asset_sub_groups'
+      existingList: currentTenantSubGroups,
+      dbTable: 'asset_sub_groups',
+      companyId: tenantCompanyId
     });
     const cleanGroup = (groupName || assetGroupName || '').trim();
     const isAct = active !== undefined ? Boolean(active) : (status ? status === 'Active' : true);
@@ -3014,13 +3043,13 @@ export async function createAssetSubGroup(req, res, next) {
       updatedAt: new Date().toISOString()
     };
 
-    const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
     const tenantFilter = tenantCompanyId ? `AND (companyId = '${tenantCompanyId}' OR companyId IS NULL)` : '';
-    const current = readAssetSubGroupsFromFile();
-    if (!isAuto && cleanCode && current.some(sg => (sg.code || '').toUpperCase() === cleanCode)) {
+    const strictCodeFilter = tenantCompanyId ? `AND companyId = '${String(tenantCompanyId).replace(/'/g, "''")}'` : '';
+    const current = currentAllSubGroups;
+    if (!isAuto && cleanCode && currentTenantSubGroups.some(sg => (sg.code || '').toUpperCase() === cleanCode)) {
       return res.status(409).json({ success: false, message: `Asset Sub Group with code "${cleanCode}" already exists.` });
     }
-    if (cleanName && current.some(sg => (!tenantCompanyId || sg.companyId === tenantCompanyId) && (sg.name || '').toLowerCase() === cleanName.toLowerCase())) {
+    if (cleanName && currentTenantSubGroups.some(sg => (sg.name || '').toLowerCase() === cleanName.toLowerCase())) {
       return res.status(409).json({ success: false, message: `Asset Sub Group with name "${cleanName}" already exists.` });
     }
 
@@ -3028,7 +3057,7 @@ export async function createAssetSubGroup(req, res, next) {
       try {
         if (!isAuto && cleanCode) {
           const dupCode = await prisma.$queryRawUnsafe(
-            `SELECT id FROM asset_sub_groups WHERE UPPER(code) = '${cleanCode.replace(/'/g, "''")}'`
+            `SELECT id FROM asset_sub_groups WHERE UPPER(code) = '${cleanCode.replace(/'/g, "''")}' ${strictCodeFilter}`
           );
           if (Array.isArray(dupCode) && dupCode.length > 0) {
             return res.status(409).json({ success: false, message: `Asset Sub Group with code "${cleanCode}" already exists.` });
@@ -3105,7 +3134,8 @@ export async function updateAssetSubGroup(req, res, next) {
     }
 
     const tenantFilter = tenantCompanyId ? `AND (companyId = '${tenantCompanyId}' OR companyId IS NULL)` : '';
-    if (cleanCode && current.some(s => s.id !== id && s.code !== id && (s.code || '').toUpperCase() === cleanCode)) {
+    const strictCodeFilter = tenantCompanyId ? `AND companyId = '${String(tenantCompanyId).replace(/'/g, "''")}'` : '';
+    if (cleanCode && current.some(s => s.id !== id && s.code !== id && (!tenantCompanyId || s.companyId === tenantCompanyId) && (s.code || '').toUpperCase() === cleanCode)) {
       return res.status(409).json({ success: false, message: `Another Asset Sub Group with code "${cleanCode}" already exists.` });
     }
     if (cleanName && current.some(s => s.id !== id && s.code !== id && (!tenantCompanyId || s.companyId === tenantCompanyId) && (s.name || '').toLowerCase() === cleanName.toLowerCase())) {
@@ -3116,7 +3146,7 @@ export async function updateAssetSubGroup(req, res, next) {
       try {
         if (cleanCode) {
           const dupCode = await prisma.$queryRawUnsafe(
-            `SELECT id FROM asset_sub_groups WHERE id != '${id.replace(/'/g, "''")}' AND code != '${id.replace(/'/g, "''")}' AND UPPER(code) = '${cleanCode.replace(/'/g, "''")}'`
+            `SELECT id FROM asset_sub_groups WHERE id != '${id.replace(/'/g, "''")}' AND code != '${id.replace(/'/g, "''")}' AND UPPER(code) = '${cleanCode.replace(/'/g, "''")}' ${strictCodeFilter}`
           );
           if (Array.isArray(dupCode) && dupCode.length > 0) {
             return res.status(409).json({ success: false, message: `Another Asset Sub Group with code "${cleanCode}" already exists.` });
@@ -3523,12 +3553,18 @@ export async function createSubCategory(req, res, next) {
       return res.status(400).json({ success: false, message: 'Sub Category Name is required.' });
     }
     const cleanName = name.trim();
+    const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
+    const currentAllSubCats = readSubCategoriesFromFile();
+    const currentTenantSubCats = tenantCompanyId
+      ? currentAllSubCats.filter(sc => sc.companyId === tenantCompanyId)
+      : currentAllSubCats;
     const { code: cleanCode, isAuto } = await getGuaranteedUniqueCode({
       entityKey: 'sub_category',
       providedCode: code,
       name: cleanName,
-      existingList: readSubCategoriesFromFile(),
-      dbTable: 'sub_categories'
+      existingList: currentTenantSubCats,
+      dbTable: 'sub_categories',
+      companyId: tenantCompanyId
     });
     let resolvedCatName = (categoryName || '').trim();
     let cleanSubGroup = (assetSubGroupName || className || '').trim();
@@ -3585,13 +3621,13 @@ export async function createSubCategory(req, res, next) {
       updatedAt: new Date().toISOString()
     };
 
-    const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
     const tenantFilter = tenantCompanyId ? `AND (companyId = '${tenantCompanyId}' OR companyId IS NULL)` : '';
-    const current = readSubCategoriesFromFile();
-    if (!isAuto && cleanCode && current.some(sc => (sc.code || '').toUpperCase() === cleanCode)) {
+    const strictCodeFilter = tenantCompanyId ? `AND companyId = '${String(tenantCompanyId).replace(/'/g, "''")}'` : '';
+    const current = currentAllSubCats;
+    if (!isAuto && cleanCode && currentTenantSubCats.some(sc => (sc.code || '').toUpperCase() === cleanCode)) {
       return res.status(409).json({ success: false, message: `Sub Category with code "${cleanCode}" already exists.` });
     }
-    if (cleanName && current.some(sc => (!tenantCompanyId || sc.companyId === tenantCompanyId) && (sc.name || '').toLowerCase() === cleanName.toLowerCase())) {
+    if (cleanName && currentTenantSubCats.some(sc => (sc.name || '').toLowerCase() === cleanName.toLowerCase())) {
       return res.status(409).json({ success: false, message: `Sub Category with name "${cleanName}" already exists.` });
     }
 
@@ -3599,7 +3635,7 @@ export async function createSubCategory(req, res, next) {
       try {
         if (!isAuto && cleanCode) {
           const dupCode = await prisma.$queryRawUnsafe(
-            `SELECT id FROM sub_categories WHERE UPPER(code) = '${cleanCode.replace(/'/g, "''")}'`
+            `SELECT id FROM sub_categories WHERE UPPER(code) = '${cleanCode.replace(/'/g, "''")}' ${strictCodeFilter}`
           );
           if (Array.isArray(dupCode) && dupCode.length > 0) {
             return res.status(409).json({ success: false, message: `Sub Category with code "${cleanCode}" already exists.` });
@@ -3744,7 +3780,8 @@ export async function updateSubCategory(req, res, next) {
     }
 
     const tenantFilter = tenantCompanyId ? `AND (companyId = '${tenantCompanyId}' OR companyId IS NULL)` : '';
-    if (cleanCode && current.some(s => s.id !== id && s.code !== id && (s.code || '').toUpperCase() === cleanCode)) {
+    const strictCodeFilter = tenantCompanyId ? `AND companyId = '${String(tenantCompanyId).replace(/'/g, "''")}'` : '';
+    if (cleanCode && current.some(s => s.id !== id && s.code !== id && (!tenantCompanyId || s.companyId === tenantCompanyId) && (s.code || '').toUpperCase() === cleanCode)) {
       return res.status(409).json({ success: false, message: `Another Sub Category with code "${cleanCode}" already exists.` });
     }
     if (cleanName && current.some(s => s.id !== id && s.code !== id && (!tenantCompanyId || s.companyId === tenantCompanyId) && (s.name || '').toLowerCase() === cleanName.toLowerCase())) {
@@ -3755,7 +3792,7 @@ export async function updateSubCategory(req, res, next) {
       try {
         if (cleanCode) {
           const dupCode = await prisma.$queryRawUnsafe(
-            `SELECT id FROM sub_categories WHERE id != '${id.replace(/'/g, "''")}' AND code != '${id.replace(/'/g, "''")}' AND UPPER(code) = '${cleanCode.replace(/'/g, "''")}'`
+            `SELECT id FROM sub_categories WHERE id != '${id.replace(/'/g, "''")}' AND code != '${id.replace(/'/g, "''")}' AND UPPER(code) = '${cleanCode.replace(/'/g, "''")}' ${strictCodeFilter}`
           );
           if (Array.isArray(dupCode) && dupCode.length > 0) {
             return res.status(409).json({ success: false, message: `Another Sub Category with code "${cleanCode}" already exists.` });
@@ -4178,10 +4215,12 @@ export async function createManufacturer(req, res, next) {
 
     const cleanName = name.trim();
     const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
-    const tenantMfrs = inMemoryManufacturers.filter(m => !tenantCompanyId || !m.companyId || m.companyId === tenantCompanyId);
+    const tenantMfrs = tenantCompanyId
+      ? inMemoryManufacturers.filter(m => m.companyId === tenantCompanyId)
+      : inMemoryManufacturers;
     const cleanCode = (code && code.trim())
       ? code.trim().toUpperCase()
-      : await generateAutoCode('manufacturer', cleanName, tenantMfrs, 'manufacturers');
+      : await generateAutoCode('manufacturer', cleanName, tenantMfrs, 'manufacturers', tenantCompanyId);
 
     if (tenantMfrs.some(m => (m.code || '').toUpperCase() === cleanCode)) {
       return res.status(409).json({ success: false, message: `Manufacturer with code "${cleanCode}" already exists. Duplicate manufacturer codes are not allowed.` });
@@ -5232,15 +5271,21 @@ export async function createEmployee(req, res, next) {
       return res.status(400).json({ success: false, message: 'Custodian Full Name is required.' });
     }
 
+    let targetCompanyId = req.tenantCompanyId || req.user?.companyId || companyId;
+    if (!targetCompanyId && isDbConnected()) {
+      const firstComp = await prisma.company.findFirst().catch(() => null);
+      if (firstComp) targetCompanyId = firstComp.id;
+    }
+
     const code = (employeeCode && employeeCode.trim())
       ? employeeCode.trim().toUpperCase()
-      : await generateAutoCode('employee', fullName, [], 'employees');
+      : await generateAutoCode('employee', fullName, [], 'employees', targetCompanyId);
     const isAct = active !== undefined ? Boolean(active) : (status ? status === 'Active' : true);
     const mail = (email || `${code.toLowerCase()}@company.local`).trim();
 
     if (isDbConnected()) {
       try {
-        const orConditions = [{ employeeCode: code }];
+        const orConditions = [{ employeeCode: code, ...(targetCompanyId ? { companyId: targetCompanyId } : {}) }];
         if (mail) orConditions.push({ email: mail });
         const existing = await prisma.employee.findFirst({
           where: { OR: orConditions }
@@ -5254,12 +5299,6 @@ export async function createEmployee(req, res, next) {
       } catch (dbErr) {
         console.warn('DB check duplicate employee skipped:', dbErr.message);
       }
-    }
-
-    let targetCompanyId = req.tenantCompanyId || req.user?.companyId || companyId;
-    if (!targetCompanyId && isDbConnected()) {
-      const firstComp = await prisma.company.findFirst().catch(() => null);
-      if (firstComp) targetCompanyId = firstComp.id;
     }
 
     if (isDbConnected() && targetCompanyId) {
@@ -5349,8 +5388,9 @@ export async function updateEmployee(req, res, next) {
 
     if (isDbConnected() && (cleanCode || cleanEmail)) {
       try {
+        const empCompanyScope = tenantCompanyId || companyId || undefined;
         const orConditions = [];
-        if (cleanCode) orConditions.push({ employeeCode: cleanCode });
+        if (cleanCode) orConditions.push({ employeeCode: cleanCode, ...(empCompanyScope ? { companyId: empCompanyScope } : {}) });
         if (cleanEmail) orConditions.push({ email: cleanEmail });
         const existing = await prisma.employee.findFirst({
           where: {
@@ -6594,14 +6634,16 @@ async function ensureBrandsTable() {
       IF NOT EXISTS (SELECT * FROM sysobjects WHERE name='brands' and xtype='U')
       CREATE TABLE brands (
         id NVARCHAR(100) PRIMARY KEY,
-        code NVARCHAR(50) NOT NULL UNIQUE,
+        companyId NVARCHAR(100) NULL,
+        code NVARCHAR(50) NOT NULL,
         name NVARCHAR(100) NOT NULL,
         manufacturerId NVARCHAR(1000) NULL,
         manufacturerName NVARCHAR(200) NULL,
         description NVARCHAR(500) NULL,
         active BIT DEFAULT 1,
         createdAt DATETIME DEFAULT CURRENT_TIMESTAMP,
-        updatedAt DATETIME DEFAULT CURRENT_TIMESTAMP
+        updatedAt DATETIME DEFAULT CURRENT_TIMESTAMP,
+        CONSTRAINT UQ_brands_company_code UNIQUE (companyId, code)
       );
 
       IF EXISTS (SELECT * FROM sys.columns WHERE object_id = OBJECT_ID('brands') AND name = 'manufacturerId' AND max_length < 2000)
@@ -6645,12 +6687,13 @@ async function ensureDisposalStatusesTable() {
       CREATE TABLE disposal_statuses (
         id NVARCHAR(100) PRIMARY KEY,
         companyId NVARCHAR(100) NULL,
-        code NVARCHAR(50) NOT NULL UNIQUE,
+        code NVARCHAR(50) NOT NULL,
         name NVARCHAR(100) NOT NULL,
         description NVARCHAR(500) NULL,
         active BIT DEFAULT 1,
         createdAt DATETIME DEFAULT CURRENT_TIMESTAMP,
-        updatedAt DATETIME DEFAULT CURRENT_TIMESTAMP
+        updatedAt DATETIME DEFAULT CURRENT_TIMESTAMP,
+        CONSTRAINT UQ_disposal_statuses_company_code UNIQUE (companyId, code)
       );
     `);
     disposalStatusesTableEnsured = true;
@@ -6705,7 +6748,7 @@ async function ensureItemMastersTable() {
       CREATE TABLE item_masters (
         id NVARCHAR(100) PRIMARY KEY,
         companyId NVARCHAR(100) NULL,
-        itemCode NVARCHAR(50) NOT NULL UNIQUE,
+        itemCode NVARCHAR(50) NOT NULL,
         itemName NVARCHAR(250) NOT NULL,
         supplierBarcode NVARCHAR(100) NULL,
         description NVARCHAR(1000) NULL,
@@ -6727,7 +6770,8 @@ async function ensureItemMastersTable() {
         imageUrl NVARCHAR(500) NULL,
         active BIT DEFAULT 1,
         createdAt DATETIME DEFAULT CURRENT_TIMESTAMP,
-        updatedAt DATETIME DEFAULT CURRENT_TIMESTAMP
+        updatedAt DATETIME DEFAULT CURRENT_TIMESTAMP,
+        CONSTRAINT UQ_item_masters_company_itemCode UNIQUE (companyId, itemCode)
       );
       IF NOT EXISTS (SELECT * FROM sys.columns WHERE object_id = OBJECT_ID('item_masters') AND name = 'brandId')
       ALTER TABLE item_masters ADD brandId NVARCHAR(100) NULL;
@@ -6783,17 +6827,21 @@ async function generateNextItemCode(tenantCompanyId = null) {
   const prefix = getPrefixForEntity('item_master') || 'ITM-';
   let allCodes = [];
   if (Array.isArray(inMemoryItemMasters)) {
-    allCodes = inMemoryItemMasters.map(i => i.itemCode || '').filter(c => c && c.startsWith(prefix));
+    allCodes = inMemoryItemMasters
+      .filter(i => !tenantCompanyId || i.companyId === tenantCompanyId)
+      .map(i => i.itemCode || '')
+      .filter(c => c && c.startsWith(prefix));
   }
   if (isDbConnected()) {
     try {
-      const rows = await prisma.$queryRawUnsafe(`SELECT itemCode FROM item_masters WHERE itemCode LIKE '${prefix}%'`);
+      const companyWhere = tenantCompanyId ? `AND companyId = '${String(tenantCompanyId).replace(/'/g, "''")}'` : '';
+      const rows = await prisma.$queryRawUnsafe(`SELECT itemCode FROM item_masters WHERE itemCode LIKE '${prefix}%' ${companyWhere}`);
       if (Array.isArray(rows)) {
         allCodes.push(...rows.map(r => r.itemCode || ''));
       }
     } catch (_) {}
   }
-  let maxSeq = 100;
+  let maxSeq = 0;
   for (const c of allCodes) {
     const num = parseInt(c.replace(prefix, ''), 10);
     if (!isNaN(num) && num > maxSeq) maxSeq = num;
@@ -7008,16 +7056,17 @@ export async function createItemMaster(req, res, next) {
 
     await ensureItemMastersTable();
 
-    // Determine cleanCode with auto-advance on collisions
+    // Determine cleanCode with auto-advance on collisions (scoped per company)
     let cleanCode = (itemCode && itemCode.trim()) ? itemCode.trim().toUpperCase() : '';
     let isCodeTaken = false;
+    const strictCompanyItemWhere = tenantCompanyId ? `AND companyId = '${String(tenantCompanyId).replace(/'/g, "''")}'` : '';
     if (cleanCode) {
-      if (inMemoryItemMasters.some(i => (i.itemCode || '').trim().toUpperCase() === cleanCode)) {
+      if (inMemoryItemMasters.some(i => (!tenantCompanyId || i.companyId === tenantCompanyId) && (i.itemCode || '').trim().toUpperCase() === cleanCode)) {
         isCodeTaken = true;
       }
       if (!isCodeTaken && isDbConnected()) {
         try {
-          const dup = await prisma.$queryRawUnsafe(`SELECT TOP 1 id FROM item_masters WHERE UPPER(itemCode) = '${cleanCode.replace(/'/g, "''")}'`);
+          const dup = await prisma.$queryRawUnsafe(`SELECT TOP 1 id FROM item_masters WHERE UPPER(itemCode) = '${cleanCode.replace(/'/g, "''")}' ${strictCompanyItemWhere}`);
           if (Array.isArray(dup) && dup.length > 0) isCodeTaken = true;
         } catch (_) {}
       }
@@ -7572,7 +7621,7 @@ export async function createUom(req, res, next) {
     const tenantUoms = targetCompanyId ? inMemoryUoms.filter(u => u.companyId === targetCompanyId) : inMemoryUoms;
     const cleanCode = (code && code.trim())
       ? code.trim().toUpperCase()
-      : await generateAutoCode('uom', cleanName, tenantUoms, 'units_of_measure');
+      : await generateAutoCode('uom', cleanName, tenantUoms, 'units_of_measure', targetCompanyId);
     const cleanSymbol = (symbol || '').trim();
     const cleanCategory = (category || 'Discrete Count').trim();
     const cleanDesc = (description || '').trim();
@@ -7590,7 +7639,7 @@ export async function createUom(req, res, next) {
     await ensureUomsTable();
     if (isDbConnected()) {
       try {
-        const companyWhere = targetCompanyId ? `AND (companyId = '${targetCompanyId}' OR companyId IS NULL)` : '';
+        const companyWhere = targetCompanyId ? `AND companyId = '${String(targetCompanyId).replace(/'/g, "''")}'` : '';
         const existing = await prisma.$queryRawUnsafe(
           `SELECT id FROM units_of_measure 
            WHERE (UPPER(code) = '${cleanCode.replace(/'/g, "''")}' OR UPPER(name) = '${cleanName.toUpperCase().replace(/'/g, "''")}')
@@ -7815,7 +7864,7 @@ export async function createDisposalStatus(req, res, next) {
     const tenantStatuses = targetCompanyId ? inMemoryDisposalStatuses.filter(s => s.companyId === targetCompanyId) : inMemoryDisposalStatuses;
     const cleanCode = (code && code.trim())
       ? code.trim().toUpperCase().replace(/\s+/g, '_')
-      : await generateAutoCode('disposal_status', cleanName, tenantStatuses, 'disposal_statuses');
+      : await generateAutoCode('disposal_status', cleanName, tenantStatuses, 'disposal_statuses', targetCompanyId);
 
     if (tenantStatuses.some(s => s.code.toLowerCase() === cleanCode.toLowerCase())) {
       return res.status(409).json({ success: false, message: `Disposal status code "${cleanCode}" already exists.` });
@@ -7826,7 +7875,7 @@ export async function createDisposalStatus(req, res, next) {
 
     if (isDbConnected()) {
       try {
-        const companyWhere = targetCompanyId ? `AND (companyId = '${targetCompanyId}' OR companyId IS NULL)` : '';
+        const companyWhere = targetCompanyId ? `AND companyId = '${String(targetCompanyId).replace(/'/g, "''")}'` : '';
         const existing = await prisma.$queryRawUnsafe(
           `SELECT id FROM disposal_statuses 
            WHERE (UPPER(code) = '${cleanCode.replace(/'/g, "''")}' OR UPPER(name) = '${cleanName.toUpperCase().replace(/'/g, "''")}')
@@ -8072,10 +8121,12 @@ export async function createBrand(req, res, next) {
 
     const cleanName = name.trim();
     const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
-    const tenantBrands = inMemoryBrands.filter(b => !tenantCompanyId || !b.companyId || b.companyId === tenantCompanyId);
+    const tenantBrands = tenantCompanyId
+      ? inMemoryBrands.filter(b => b.companyId === tenantCompanyId)
+      : inMemoryBrands;
     const cleanCode = (code && code.trim())
       ? code.trim().toUpperCase()
-      : await generateAutoCode('brand', cleanName, tenantBrands, 'brands');
+      : await generateAutoCode('brand', cleanName, tenantBrands, 'brands', tenantCompanyId);
 
     if (tenantBrands.some(b => (b.code || '').toUpperCase() === cleanCode)) {
       return res.status(409).json({ success: false, message: `Brand with code "${cleanCode}" already exists. Duplicate brand codes are not allowed.` });
@@ -8087,9 +8138,10 @@ export async function createBrand(req, res, next) {
     if (isDbConnected()) {
       try {
         const tenantFilter = tenantCompanyId ? `AND (companyId = '${tenantCompanyId.replace(/'/g, "''")}' OR companyId IS NULL)` : '';
+        const strictCodeFilter = tenantCompanyId ? `AND companyId = '${tenantCompanyId.replace(/'/g, "''")}'` : '';
         if (cleanCode) {
           const dupCode = await prisma.$queryRawUnsafe(`
-            SELECT TOP 1 id FROM brands WHERE UPPER(code) = '${cleanCode.replace(/'/g, "''")}'
+            SELECT TOP 1 id FROM brands WHERE UPPER(code) = '${cleanCode.replace(/'/g, "''")}' ${strictCodeFilter}
           `);
           if (Array.isArray(dupCode) && dupCode.length > 0) {
             return res.status(409).json({ success: false, message: `Brand with code "${cleanCode}" already exists.` });
@@ -8210,9 +8262,10 @@ export async function updateBrand(req, res, next) {
     if (isDbConnected()) {
       try {
         const tenantFilter = tenantCompanyId ? `AND (companyId = '${tenantCompanyId.replace(/'/g, "''")}' OR companyId IS NULL)` : '';
+        const strictCodeFilter = tenantCompanyId ? `AND companyId = '${tenantCompanyId.replace(/'/g, "''")}'` : '';
         if (cleanCode) {
           const dupCode = await prisma.$queryRawUnsafe(`
-            SELECT TOP 1 id FROM brands WHERE id != '${existing.id.replace(/'/g, "''")}' AND UPPER(code) = '${cleanCode.replace(/'/g, "''")}'
+            SELECT TOP 1 id FROM brands WHERE id != '${existing.id.replace(/'/g, "''")}' AND UPPER(code) = '${cleanCode.replace(/'/g, "''")}' ${strictCodeFilter}
           `);
           if (Array.isArray(dupCode) && dupCode.length > 0) {
             return res.status(409).json({ success: false, message: `Brand with code "${cleanCode}" already exists.` });
@@ -8756,7 +8809,7 @@ export async function createLocationLevel(req, res, next) {
     const tenantRecords = targetCompanyId ? allRecords.filter(r => r.companyId === targetCompanyId) : allRecords;
     const cleanCode = (code && code.trim())
       ? code.trim().toUpperCase()
-      : await generateAutoCode(`location_level_${level}`, cleanName, tenantRecords, tableName);
+      : await generateAutoCode(`location_level_${level}`, cleanName, tenantRecords, tableName, targetCompanyId);
 
     if (tenantRecords.some(item => (item.code || '').toUpperCase() === cleanCode)) {
       return res.status(409).json({ success: false, message: `Location Code "${cleanCode}" already exists in Location Level ${level}. Duplicate codes are not allowed.` });
@@ -8767,7 +8820,7 @@ export async function createLocationLevel(req, res, next) {
 
     if (isDbConnected()) {
       try {
-        const companyWhere = targetCompanyId ? `AND (companyId = '${targetCompanyId}' OR companyId IS NULL)` : '';
+        const companyWhere = targetCompanyId ? `AND companyId = '${String(targetCompanyId).replace(/'/g, "''")}'` : '';
         const existing = await prisma.$queryRawUnsafe(`
           SELECT id, code, name FROM ${tableName}
           WHERE (UPPER(code) = '${cleanCode.replace(/'/g, "''")}' OR UPPER(name) = '${cleanName.toUpperCase().replace(/'/g, "''")}')
@@ -8865,7 +8918,7 @@ export async function updateLocationLevel(req, res, next) {
 
     if (isDbConnected()) {
       try {
-        const companyWhere = targetCompanyId ? `AND (companyId = '${targetCompanyId}' OR companyId IS NULL)` : '';
+        const companyWhere = targetCompanyId ? `AND companyId = '${String(targetCompanyId).replace(/'/g, "''")}'` : '';
         const existing = await prisma.$queryRawUnsafe(`
           SELECT id, code, name FROM ${tableName}
           WHERE (UPPER(code) = '${cleanCode.replace(/'/g, "''")}' OR UPPER(name) = '${cleanName.toUpperCase().replace(/'/g, "''")}') 
@@ -9070,7 +9123,7 @@ export async function createAssetCondition(req, res, next) {
     const tenantConds = targetCompanyId ? inMemoryAssetConditions.filter(c => c.companyId === targetCompanyId) : inMemoryAssetConditions;
     const cleanCode = (code && code.trim())
       ? code.trim().toUpperCase()
-      : await generateAutoCode('asset_condition', cleanName, tenantConds, 'asset_conditions');
+      : await generateAutoCode('asset_condition', cleanName, tenantConds, 'asset_conditions', targetCompanyId);
     const cleanDesc = (description || '').trim();
     const isAct = active !== false;
 
@@ -9080,7 +9133,7 @@ export async function createAssetCondition(req, res, next) {
 
     if (isDbConnected()) {
       try {
-        const companyWhere = targetCompanyId ? `AND (companyId = '${targetCompanyId}' OR companyId IS NULL)` : '';
+        const companyWhere = targetCompanyId ? `AND companyId = '${String(targetCompanyId).replace(/'/g, "''")}'` : '';
         const existing = await prisma.$queryRawUnsafe(
           `SELECT id FROM asset_conditions 
            WHERE (UPPER(code) = '${cleanCode.replace(/'/g, "''")}' OR UPPER(name) = '${cleanName.toUpperCase().replace(/'/g, "''")}')
@@ -9294,11 +9347,16 @@ export async function createSupplier(req, res, next) {
     const cleanName = (providerName || name || '').trim();
     if (!cleanName) return res.status(400).json({ success: false, message: 'Supplier/Vendor Name is required.' });
 
+    const tenantCompanyId = req.tenantCompanyId || req.user?.companyId || null;
+    const tenantSuppliers = tenantCompanyId
+      ? inMemorySuppliers.filter(s => s.companyId === tenantCompanyId)
+      : inMemorySuppliers;
     const cleanCode = (code && code.trim())
       ? code.trim().toUpperCase()
-      : await generateAutoCode('supplier', cleanName, inMemorySuppliers, 'service_providers');
+      : await generateAutoCode('supplier', cleanName, tenantSuppliers, 'service_providers', tenantCompanyId);
     const newRecord = {
       id: crypto.randomUUID(),
+      companyId: tenantCompanyId,
       code: cleanCode,
       name: cleanName,
       providerName: cleanName,
