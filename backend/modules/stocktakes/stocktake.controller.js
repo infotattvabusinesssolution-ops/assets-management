@@ -55,18 +55,24 @@ export async function createCampaign(req, res, next) {
       }
 
       if (!siteId && !scope.allowAllSites) {
-        const defaultSite = await prisma.site?.findFirst({ where: { active: true } });
+        const siteWhere = companyId ? { companyId, active: true } : { active: true };
+        const defaultSite = await prisma.site?.findFirst({ where: siteWhere })
+          || (companyId ? await prisma.site?.findFirst({ where: { companyId } }) : null);
         siteId = defaultSite?.id;
       }
 
       if (companyId) {
         const result = await prisma.$transaction(async (tx) => {
+          const fallbackSiteId = siteId
+            || (await tx.site.findFirst({ where: { companyId, active: true } }))?.id
+            || (await tx.site.findFirst({ where: { companyId } }))?.id
+            || '';
           const campaign = await tx.stocktakeCampaign.create({
             data: {
               campaignNumber,
               title,
               companyId,
-              siteId: siteId || (await tx.site.findFirst({ where: { active: true } }))?.id || '',
+              siteId: fallbackSiteId,
               buildingId: scope.buildingId || null,
               categoryId: scope.categoryId || null,
               mode: mode || 'FULL_CENSUS',

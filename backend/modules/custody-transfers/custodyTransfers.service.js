@@ -11,13 +11,16 @@ export class CustodyTransfersService {
   /**
    * Get KPI Summary Cards data matching Screenshot 25
    */
-  static async getKpis() {
+  static async getKpis(assetScope = {}) {
     if (!isDbConnected()) throw new Error('Database is unavailable.');
+    const hasScope = assetScope && Object.keys(assetScope).length > 0;
+    const assetWhere = hasScope ? { active: true, ...assetScope } : { active: true };
+    const transferFilter = hasScope ? { asset: assetScope } : {};
     const [totalAssets, assignedAssets, pendingTransfers, transfersThisMonth] = await Promise.all([
-      prisma.asset.count({ where: { active: true } }),
-      prisma.asset.count({ where: { active: true, custodianId: { not: null } } }),
-      prisma.assetTransfer.count({ where: { status: { in: ['PENDING', 'PENDING_APPROVAL', 'REQUESTED'] } } }),
-      prisma.assetTransfer.count({ where: { createdAt: { gte: new Date(new Date().getFullYear(), new Date().getMonth(), 1) } } })
+      prisma.asset.count({ where: assetWhere }),
+      prisma.asset.count({ where: { ...assetWhere, custodianId: { not: null } } }),
+      prisma.assetTransfer.count({ where: { ...transferFilter, status: { in: ['PENDING', 'PENDING_APPROVAL', 'REQUESTED'] } } }),
+      prisma.assetTransfer.count({ where: { ...transferFilter, createdAt: { gte: new Date(new Date().getFullYear(), new Date().getMonth(), 1) } } })
     ]);
     const unassignedAssets = totalAssets - assignedAssets;
     return {
@@ -45,7 +48,8 @@ export class CustodyTransfersService {
       page = 1,
       limit = 10,
       sortBy = 'assetNumber',
-      sortOrder = 'asc'
+      sortOrder = 'asc',
+      assetScope = {}
     } = params;
 
     if (!isDbConnected()) throw new Error('Database is unavailable.');
@@ -53,8 +57,9 @@ export class CustodyTransfersService {
 
     if (isDbConnected()) {
       try {
+        const assetWhere = assetScope && Object.keys(assetScope).length > 0 ? { active: true, ...assetScope } : { active: true };
         const dbAssets = await prisma.asset.findMany({
-          where: { active: true },
+          where: assetWhere,
           include: {
             category: true,
             site: true,
@@ -173,14 +178,20 @@ export class CustodyTransfersService {
   /**
    * Get Single Asset Details with sub-tabs
    */
-  static async getAssetById(assetId) {
+  static async getAssetById(assetId, assetScope = {}) {
     if (isDbConnected()) {
       try {
+        const hasScope = assetScope && Object.keys(assetScope).length > 0;
         const a = await prisma.asset.findFirst({
           where: {
-            OR: [
-              { id: assetId },
-              { assetId: assetId }
+            AND: [
+              {
+                OR: [
+                  { id: assetId },
+                  { assetId: assetId }
+                ]
+              },
+              ...(hasScope ? [assetScope] : [])
             ]
           },
           include: {
@@ -908,10 +919,14 @@ export class CustodyTransfersService {
   /**
    * Get Pending Approvals list
    */
-  static async getPendingApprovals() {
+  static async getPendingApprovals(assetScope = {}) {
     if (!isDbConnected()) throw new Error('Database is unavailable.');
+    const hasScope = assetScope && Object.keys(assetScope).length > 0;
     const rows = await prisma.assetTransfer.findMany({
-      where: { status: { in: ['PENDING', 'PENDING_APPROVAL', 'REQUESTED'] } },
+      where: {
+        status: { in: ['PENDING', 'PENDING_APPROVAL', 'REQUESTED'] },
+        ...(hasScope ? { asset: assetScope } : {})
+      },
       include: { asset: { include: { site: true } }, requestedBy: true, toCustodian: true },
       orderBy: { createdAt: 'desc' }
     });
@@ -924,9 +939,11 @@ export class CustodyTransfersService {
     }));
   }
 
-  static async getRecentMovements() {
+  static async getRecentMovements(assetScope = {}) {
     if (!isDbConnected()) throw new Error('Database is unavailable.');
+    const hasScope = assetScope && Object.keys(assetScope).length > 0;
     const rows = await prisma.assetTransfer.findMany({
+      where: hasScope ? { asset: assetScope } : {},
       include: { asset: { include: { site: true } }, requestedBy: true, toCustodian: true },
       orderBy: { createdAt: 'desc' }, take: 25
     });

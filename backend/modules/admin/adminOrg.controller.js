@@ -884,7 +884,11 @@ export async function deleteAdminUser(req, res) {
 
 export async function getAdminRoles(req, res) {
   try {
-    const targetCompanyId = req.query.companyId || req.tenantCompanyId || req.user?.companyId;
+    const userCompanyId = req.tenantCompanyId || req.user?.companyId || null;
+    const isPlatformSuperAdmin = req.user?.role?.code === 'SUPER_ADMIN' || req.user?.role?.code === 'PLATFORM_SUPER_ADMIN';
+    const targetCompanyId = (!isPlatformSuperAdmin && userCompanyId)
+      ? userCompanyId
+      : (req.query.companyId || userCompanyId);
 
     const whereClause = targetCompanyId
       ? {
@@ -1795,6 +1799,14 @@ export async function deleteDepartment(req, res) {
     const { id } = req.params;
     const force = req.query.force === 'true';
     const action = req.query.action;
+    const tenantCompanyId = req.tenantCompanyId || req.user?.companyId || null;
+
+    const existingDept = await prisma.department.findUnique({ where: { id } }).catch(() => null);
+    if (tenantCompanyId && existingDept?.companyId && existingDept.companyId !== tenantCompanyId) {
+      return res.status(403).json({ success: false, message: 'Access denied: department belongs to another company.' });
+    }
+    const ownerCompanyId = existingDept?.companyId || tenantCompanyId || null;
+    const companyFilter = ownerCompanyId ? { companyId: ownerCompanyId } : {};
 
     if (action === 'deactivate') {
       await prisma.department.update({ where: { id }, data: { active: false } }).catch(() => null);
@@ -1803,9 +1815,9 @@ export async function deleteDepartment(req, res) {
       return res.json({ success: true, message: 'Department marked Inactive.' });
     }
 
-    const assetCount = await prisma.asset.count({ where: { departmentId: id } }).catch(() => 0);
-    const costCenterCount = await prisma.costCenter.count({ where: { departmentId: id } }).catch(() => 0);
-    const userCount = await prisma.user.count({ where: { departmentId: id } }).catch(() => 0);
+    const assetCount = await prisma.asset.count({ where: { ...companyFilter, departmentId: id } }).catch(() => 0);
+    const costCenterCount = await prisma.costCenter.count({ where: { ...companyFilter, departmentId: id } }).catch(() => 0);
+    const userCount = await prisma.user.count({ where: { ...companyFilter, departmentId: id } }).catch(() => 0);
     const totalLinked = assetCount + costCenterCount + userCount;
 
     if (totalLinked > 0 && !force) {
@@ -1828,10 +1840,10 @@ export async function deleteDepartment(req, res) {
     }
 
     if (assetCount > 0 && force) {
-      await prisma.asset.updateMany({ where: { departmentId: id }, data: { departmentId: null } }).catch(() => null);
+      await prisma.asset.updateMany({ where: { ...companyFilter, departmentId: id }, data: { departmentId: null } }).catch(() => null);
     }
     if (costCenterCount > 0 && force) {
-      await prisma.costCenter.updateMany({ where: { departmentId: id }, data: { departmentId: null } }).catch(() => null);
+      await prisma.costCenter.updateMany({ where: { ...companyFilter, departmentId: id }, data: { departmentId: null } }).catch(() => null);
     }
 
     try {
@@ -2044,6 +2056,14 @@ export async function deleteCostCenter(req, res) {
     const { id } = req.params;
     const force = req.query.force === 'true';
     const action = req.query.action;
+    const tenantCompanyId = req.tenantCompanyId || req.user?.companyId || null;
+
+    const existingCc = await prisma.costCenter.findUnique({ where: { id } }).catch(() => null);
+    if (tenantCompanyId && existingCc?.companyId && existingCc.companyId !== tenantCompanyId) {
+      return res.status(403).json({ success: false, message: 'Access denied: section belongs to another company.' });
+    }
+    const ownerCompanyId = existingCc?.companyId || tenantCompanyId || null;
+    const companyFilter = ownerCompanyId ? { companyId: ownerCompanyId } : {};
 
     if (action === 'deactivate') {
       await prisma.costCenter.update({ where: { id }, data: { active: false } }).catch(() => null);
@@ -2052,8 +2072,8 @@ export async function deleteCostCenter(req, res) {
       return res.json({ success: true, message: 'Section marked Inactive.' });
     }
 
-    const assetCount = await prisma.asset.count({ where: { costCenterId: id } }).catch(() => 0);
-    const userCount = await prisma.user.count({ where: { costCenterId: id } }).catch(() => 0);
+    const assetCount = await prisma.asset.count({ where: { ...companyFilter, costCenterId: id } }).catch(() => 0);
+    const userCount = await prisma.user.count({ where: { ...companyFilter, costCenterId: id } }).catch(() => 0);
     const totalLinked = assetCount + userCount;
 
     if (totalLinked > 0 && !force) {
@@ -2074,7 +2094,7 @@ export async function deleteCostCenter(req, res) {
     }
 
     if (assetCount > 0 && force) {
-      await prisma.asset.updateMany({ where: { costCenterId: id }, data: { costCenterId: null } }).catch(() => null);
+      await prisma.asset.updateMany({ where: { ...companyFilter, costCenterId: id }, data: { costCenterId: null } }).catch(() => null);
     }
 
     try {

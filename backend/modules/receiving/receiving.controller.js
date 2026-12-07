@@ -355,16 +355,22 @@ export async function createReceipt(req, res, next) {
       company = await prisma.company.findFirst({ where: { active: true } });
     }
     if (!company) {
-      const fallbackResult = await ReceivingService.submitReceivingTransaction(req.body, req.user);
+      const fallbackUser = req.user ? { ...req.user, companyId: targetCompanyId || req.user.companyId } : { companyId: targetCompanyId };
+      const fallbackResult = await ReceivingService.submitReceivingTransaction(req.body, fallbackUser);
       return res.status(201).json({ success: true, ...fallbackResult });
     }
     companyId = company.id;
 
-    let site = await prisma.site.findFirst({ where: { active: true } });
+    let site = siteId
+      ? await prisma.site.findFirst({ where: { id: siteId, companyId: company.id } })
+      : await prisma.site.findFirst({ where: { companyId: company.id, active: true } });
+    if (!site) site = await prisma.site.findFirst({ where: { companyId: company.id } });
     if (!site) site = { id: company.id };
     siteId = site.id;
 
-    let defaultCategory = await prisma.category.findFirst({ where: { active: true } });
+    let defaultCategory = await prisma.category.findFirst({ where: { companyId: company.id, active: true } })
+      || await prisma.category.findFirst({ where: { companyId: company.id } })
+      || await prisma.category.findFirst({ where: { companyId: null, active: true } });
 
     const result = await prisma.$transaction(async (tx) => {
       const receiptNumber = 'REC-' + Date.now().toString(36).toUpperCase();

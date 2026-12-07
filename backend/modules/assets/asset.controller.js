@@ -21,6 +21,29 @@ const warrantyEndFor = (start, years) => {
   return date;
 };
 
+async function resolveCompanyRecord(model, orConditions, companyId) {
+  if (!orConditions || orConditions.length === 0) return null;
+  if (companyId) {
+    const scoped = await model.findFirst({ where: { companyId, OR: orConditions } });
+    if (scoped) return scoped;
+    return model.findFirst({ where: { companyId: null, OR: orConditions } });
+  }
+  return model.findFirst({ where: { OR: orConditions } });
+}
+
+async function resolveCompanyCategory(rawCategory, companyId) {
+  let category = rawCategory
+    ? await resolveCompanyRecord(prisma.category, [{ id: rawCategory }, { code: rawCategory }, { name: rawCategory }], companyId)
+    : null;
+  if (!category && companyId) {
+    category = await prisma.category.findFirst({ where: { companyId, active: true } });
+  }
+  if (!category) {
+    category = await prisma.category.findFirst({ where: { ...(companyId ? { companyId: null } : {}), active: true } });
+  }
+  return category;
+}
+
 export const toValidDateOrNull = (val) => {
   if (!val) return null;
   if (val instanceof Date) return Number.isNaN(val.getTime()) ? null : val;
@@ -394,22 +417,44 @@ export async function createAsset(req, res, next) {
     const rawMfr = req.body.manufacturerId || req.body.manufacturer || req.body.brand || null;
     const rawModel = req.body.modelId || req.body.model || req.body.modelNumber || null;
 
-    // 1. Resolve or auto-create Category
-    let category = await prisma.category.findFirst({
-      where: {
-        OR: [
-          { id: rawCategory },
-          { code: rawCategory },
-          { name: rawCategory }
-        ]
-      }
-    });
-    if (!category) {
-      category = await prisma.category.findFirst({ where: { active: true } });
+    // 1. Resolve Company FIRST — TENANT ISOLATION: Force from user
+    let company = null;
+    const forcedCompanyId = req.tenantCompanyId || req.user?.companyId;
+    if (forcedCompanyId) {
+      company = await prisma.company.findFirst({
+        where: { id: forcedCompanyId }
+      });
     }
+    if (!company && rawCompany) {
+      company = await prisma.company.findFirst({
+        where: {
+          OR: [
+            { id: rawCompany },
+            { code: rawCompany },
+            { name: rawCompany }
+          ]
+        }
+      });
+    }
+    if (!company) {
+      company = await prisma.company.findFirst({ where: { active: true } });
+    }
+    if (!company) {
+      company = await prisma.company.create({
+        data: {
+          code: 'CMP-DEFAULT',
+          name: 'Corporate HQ'
+        }
+      });
+    }
+    const companyId = company.id;
+
+    // 2. Resolve or auto-create Category (scoped to company)
+    let category = await resolveCompanyCategory(rawCategory, companyId);
     if (!category) {
       category = await prisma.category.create({
         data: {
+          companyId,
           code: 'CAT-' + rawCategory.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 8),
           name: rawCategory
         }
@@ -423,14 +468,17 @@ export async function createAsset(req, res, next) {
       const cleanKey = subName.replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
       const possibleCodes = [rawAssetClass, subName, 'SUB-' + cleanKey, 'CLS-' + cleanKey, cleanKey];
 
-      // 1. Find by ID, name, or possible codes (active or inactive)
+      // Find by ID, name, or possible codes within company (or global)
       assetClass = await prisma.subCategory.findFirst({
         where: {
-          OR: [
-            { id: rawAssetClass },
-            { name: { equals: subName } },
-            { code: { in: possibleCodes } }
-          ]
+          ...(companyId ? { OR: [{ companyId }, { companyId: null }] } : {}),
+          AND: [{
+            OR: [
+              { id: rawAssetClass },
+              { name: { equals: subName } },
+              { code: { in: possibleCodes } }
+            ]
+          }]
         },
         select: { id: true, code: true, name: true, categoryId: true, active: true }
       }).catch(() => null);
@@ -447,11 +495,12 @@ export async function createAsset(req, res, next) {
           }).catch(() => null);
         }
       } else {
-        // 2. Not found, create with a guaranteed unique code
+        // Not found, create with a guaranteed unique code under company
         try {
           const uniqueCode = 'SUB-' + cleanKey.slice(0, 6) + '-' + Math.floor(100 + Math.random() * 900);
           assetClass = await prisma.subCategory.create({
             data: {
+              companyId,
               categoryId: categoryId || null,
               name: subName,
               code: uniqueCode,
@@ -535,43 +584,12 @@ export async function createAsset(req, res, next) {
       if (existingSerial) return res.status(409).json({ success: false, message: `Serial number ${existingSerial.serialNumber} is already registered to ${existingSerial.assetId}.` });
     }
 
-    // 2. Resolve or fallback Company — TENANT ISOLATION: Force from user
-    let company = null;
-    const forcedCompanyId = req.tenantCompanyId || req.user?.companyId;
-    if (forcedCompanyId) {
-      company = await prisma.company.findFirst({
-        where: { id: forcedCompanyId }
-      });
-    }
-    if (!company && rawCompany) {
-      company = await prisma.company.findFirst({
-        where: {
-          OR: [
-            { id: rawCompany },
-            { code: rawCompany },
-            { name: rawCompany }
-          ]
-        }
-      });
-    }
-    if (!company) {
-      company = await prisma.company.findFirst({ where: { active: true } });
-    }
-    if (!company) {
-      company = await prisma.company.create({
-        data: {
-          code: 'CMP-DEFAULT',
-          name: 'Corporate HQ'
-        }
-      });
-    }
-    const companyId = company.id;
-
-    // 3. Resolve or fallback Site
+    // 3. Resolve or fallback Site (scoped to companyId)
     let site = null;
     if (rawSite) {
       site = await prisma.site.findFirst({
         where: {
+          companyId,
           OR: [
             { id: rawSite },
             { code: rawSite },
@@ -581,7 +599,7 @@ export async function createAsset(req, res, next) {
       });
     }
     if (!site) {
-      site = await prisma.site.findFirst({ where: { active: true } });
+      site = await prisma.site.findFirst({ where: { companyId, active: true } });
     }
     if (!site) {
       site = await prisma.site.create({
@@ -594,7 +612,7 @@ export async function createAsset(req, res, next) {
     }
     const siteId = site.id;
 
-    // 4. Resolve Department & Cost Center if provided (checking ID, code, and name)
+    // 4. Resolve Department & Cost Center if provided (scoped to companyId)
     let departmentId = null;
     const deptIdInput = req.body.departmentId;
     const deptNameInput = req.body.department;
@@ -604,7 +622,7 @@ export async function createAsset(req, res, next) {
       if (deptNameInput) orConditions.push({ id: deptNameInput }, { code: deptNameInput }, { name: deptNameInput });
       if (rawDept && rawDept !== deptIdInput && rawDept !== deptNameInput) orConditions.push({ id: rawDept }, { code: rawDept }, { name: rawDept });
       const dept = await prisma.department.findFirst({
-        where: { OR: orConditions }
+        where: { companyId, OR: orConditions }
       });
       if (dept) {
         departmentId = dept.id;
@@ -633,7 +651,7 @@ export async function createAsset(req, res, next) {
       if (ccNameInput) orConditions.push({ id: ccNameInput }, { code: ccNameInput }, { name: ccNameInput });
       if (rawCostCenter && rawCostCenter !== ccIdInput && rawCostCenter !== ccNameInput) orConditions.push({ id: rawCostCenter }, { code: rawCostCenter }, { name: rawCostCenter });
       const cc = await prisma.costCenter.findFirst({
-        where: { OR: orConditions }
+        where: { companyId, OR: orConditions }
       });
       if (cc) {
         costCenterId = cc.id;
@@ -653,11 +671,12 @@ export async function createAsset(req, res, next) {
       }
     }
 
-    // 5. Resolve Custodian / Employee if provided
+    // 5. Resolve Custodian / Employee if provided (scoped to companyId)
     let custodianId = null;
     if (rawCustodian) {
       const emp = await prisma.employee.findFirst({
         where: {
+          companyId,
           OR: [
             { id: rawCustodian },
             { employeeCode: rawCustodian },
@@ -676,7 +695,7 @@ export async function createAsset(req, res, next) {
           OR: [{ id: rawBuilding }, { code: rawBuilding }, { name: rawBuilding }]
         }
       }) || await prisma.building.findFirst({
-        where: { OR: [{ id: rawBuilding }, { code: rawBuilding }, { name: rawBuilding }] }
+        where: { site: { companyId }, OR: [{ id: rawBuilding }, { code: rawBuilding }, { name: rawBuilding }] }
       });
       if (bld) buildingId = bld.id;
     }
@@ -701,35 +720,26 @@ export async function createAsset(req, res, next) {
       if (rm) roomId = rm.id;
     }
 
-    // 6. Resolve or auto-create Manufacturer
+    // 6. Resolve or auto-create Manufacturer (scoped to companyId)
     let manufacturerId = null;
     if (rawMfr) {
-      let mfr = await prisma.manufacturer.findFirst({
-        where: { OR: [{ id: rawMfr }, { name: rawMfr }] }
-      });
+      let mfr = await resolveCompanyRecord(prisma.manufacturer, [{ id: rawMfr }, { name: rawMfr }], companyId);
       if (!mfr) {
         mfr = await prisma.manufacturer.create({
-          data: { name: rawMfr }
+          data: { companyId, name: rawMfr }
         });
       }
       manufacturerId = mfr.id;
     }
 
-    // 7. Resolve or auto-create Model
+    // 7. Resolve or auto-create Model (scoped to companyId)
     let modelId = null;
     if (rawModel && manufacturerId) {
-      let mdl = await prisma.assetModel.findFirst({
-        where: {
-          OR: [
-            { id: rawModel },
-            { name: rawModel },
-            { modelNumber: rawModel }
-          ]
-        }
-      });
+      let mdl = await resolveCompanyRecord(prisma.assetModel, [{ id: rawModel }, { name: rawModel }, { modelNumber: rawModel }], companyId);
       if (!mdl) {
         mdl = await prisma.assetModel.create({
           data: {
+            companyId,
             name: rawModel,
             modelNumber: req.body.modelNumber || rawModel,
             manufacturerId,
@@ -1463,36 +1473,31 @@ export async function updateAsset(req, res, next) {
     if (macAddress !== undefined) updateData.macAddress = macAddress;
     if (healthScore !== undefined) updateData.healthScore = Number.isFinite(Number(healthScore)) ? Number(healthScore) : oldAsset.healthScore;
 
-    // Relational lookups: Category
+    // Relational lookups: Category (scoped to asset's company)
     const rawCategory = categoryId || category;
     if (rawCategory) {
-      const cat = await prisma.category.findFirst({
-        where: { OR: [{ id: rawCategory }, { code: rawCategory }, { name: rawCategory }] }
-      });
+      const cat = await resolveCompanyRecord(prisma.category, [{ id: rawCategory }, { code: rawCategory }, { name: rawCategory }], oldAsset.companyId);
       if (cat) updateData.categoryId = cat.id;
     }
 
-    // Relational lookups: Manufacturer
+    // Relational lookups: Manufacturer (scoped to asset's company)
     const rawManufacturer = manufacturerId || manufacturer;
     if (rawManufacturer) {
-      let mfr = await prisma.manufacturer.findFirst({
-        where: { OR: [{ id: rawManufacturer }, { name: rawManufacturer }] }
-      });
+      let mfr = await resolveCompanyRecord(prisma.manufacturer, [{ id: rawManufacturer }, { name: rawManufacturer }], oldAsset.companyId);
       if (!mfr && typeof rawManufacturer === 'string') {
-        mfr = await prisma.manufacturer.create({ data: { name: rawManufacturer } });
+        mfr = await prisma.manufacturer.create({ data: { companyId: oldAsset.companyId, name: rawManufacturer } });
       }
       if (mfr) updateData.manufacturerId = mfr.id;
     }
 
-    // Relational lookups: Model
+    // Relational lookups: Model (scoped to asset's company)
     const rawMdl = modelId || model;
     if (rawMdl) {
-      let mdl = await prisma.assetModel.findFirst({
-        where: { OR: [{ id: rawMdl }, { name: rawMdl }, { modelNumber: rawMdl }] }
-      });
+      let mdl = await resolveCompanyRecord(prisma.assetModel, [{ id: rawMdl }, { name: rawMdl }, { modelNumber: rawMdl }], oldAsset.companyId);
       if (!mdl && typeof rawMdl === 'string' && (updateData.manufacturerId || oldAsset.manufacturerId)) {
         mdl = await prisma.assetModel.create({
           data: {
+            companyId: oldAsset.companyId,
             name: rawMdl,
             modelNumber: rawMdl,
             manufacturerId: updateData.manufacturerId || oldAsset.manufacturerId,
@@ -3239,26 +3244,13 @@ export async function createChildAsset(req, res, next) {
     // 2. Resolve User for audit & createdBy
     const finalUserId = await getDbUserId(req.user);
 
-    // 3. Resolve Category
+    // 3. Resolve Category (scoped to parent company)
     const categoryQuery = rawCategory || parent.categoryId;
-    let category = null;
-    if (categoryQuery) {
-      category = await prisma.category.findFirst({
-        where: {
-          OR: [
-            { id: categoryQuery },
-            { code: categoryQuery },
-            { name: categoryQuery }
-          ]
-        }
-      });
-    }
-    if (!category) {
-      category = await prisma.category.findFirst({ where: { active: true } });
-    }
+    let category = await resolveCompanyCategory(categoryQuery, parent.companyId);
     if (!category) {
       category = await prisma.category.create({
         data: {
+          companyId: parent.companyId,
           code: 'CAT-CHILD',
           name: 'Components & Accessories'
         }
@@ -3266,14 +3258,12 @@ export async function createChildAsset(req, res, next) {
     }
     const categoryId = category.id;
 
-    // 4. Resolve Manufacturer & Model
+    // 4. Resolve Manufacturer & Model (scoped to parent company)
     let manufacturerId = null;
     if (rawMfr) {
-      let mfr = await prisma.manufacturer.findFirst({
-        where: { OR: [{ id: rawMfr }, { name: rawMfr }] }
-      });
+      let mfr = await resolveCompanyRecord(prisma.manufacturer, [{ id: rawMfr }, { name: rawMfr }], parent.companyId);
       if (!mfr) {
-        mfr = await prisma.manufacturer.create({ data: { name: rawMfr } });
+        mfr = await prisma.manufacturer.create({ data: { companyId: parent.companyId, name: rawMfr } });
       }
       manufacturerId = mfr.id;
     } else if (parent.manufacturerId) {
@@ -3282,20 +3272,20 @@ export async function createChildAsset(req, res, next) {
 
     let modelId = null;
     if (rawModel) {
-      let mdl = await prisma.assetModel.findFirst({
-        where: { OR: [{ id: rawModel }, { name: rawModel }, { modelNumber: rawModel }] }
-      });
+      let mdl = await resolveCompanyRecord(prisma.assetModel, [{ id: rawModel }, { name: rawModel }, { modelNumber: rawModel }], parent.companyId);
       if (!mdl) {
         // AssetModel table requires manufacturerId String
         if (!manufacturerId) {
-          let defMfr = await prisma.manufacturer.findFirst();
+          let defMfr = await prisma.manufacturer.findFirst({ where: { ...(parent.companyId ? { companyId: parent.companyId } : {}) } })
+            || await prisma.manufacturer.findFirst({ where: { companyId: null } });
           if (!defMfr) {
-            defMfr = await prisma.manufacturer.create({ data: { name: 'Generic OEM' } });
+            defMfr = await prisma.manufacturer.create({ data: { companyId: parent.companyId, name: 'Generic OEM' } });
           }
           manufacturerId = defMfr.id;
         }
         mdl = await prisma.assetModel.create({
           data: {
+            companyId: parent.companyId,
             name: rawModel,
             modelNumber: rawModel,
             manufacturerId,

@@ -227,8 +227,9 @@ export async function completeTagging(req, res, next) {
  */
 export async function addManualAsset(req, res, next) {
   try {
-    const asset = await TaggingService.addManualAsset(req.body);
-    const summary = await TaggingService.getTaggingSummary();
+    const tenantCompanyId = req.tenantCompanyId || req.user?.companyId || null;
+    const asset = await TaggingService.addManualAsset(req.body, tenantCompanyId);
+    const summary = await TaggingService.getTaggingSummary(tenantCompanyId, req.dataScopeFilter);
     res.json({
       success: true,
       message: 'Asset successfully added to tagging workspace',
@@ -245,9 +246,10 @@ export async function addManualAsset(req, res, next) {
  */
 export async function importAssets(req, res, next) {
   try {
+    const tenantCompanyId = req.tenantCompanyId || req.user?.companyId || null;
     const { assets = [] } = req.body;
-    const result = await TaggingService.importAssets(assets);
-    const summary = await TaggingService.getTaggingSummary();
+    const result = await TaggingService.importAssets(assets, tenantCompanyId, req.dataScopeFilter);
+    const summary = await TaggingService.getTaggingSummary(tenantCompanyId, req.dataScopeFilter);
     res.json({
       success: true,
       message: `Successfully imported ${result.count} assets for tagging`,

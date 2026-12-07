@@ -701,15 +701,25 @@ class TaggingServiceStore {
   }
 
   // Add Asset Manually
-  async addManualAsset(assetData) {
+  async addManualAsset(assetData, tenantCompanyId = null) {
     if (!isSqlServerConnected) throw new Error('Database is unavailable.');
     if (!assetData.assetName?.trim()) throw new Error('Asset name is required.');
-    const [company, site, category] = await Promise.all([
-      prisma.company.findFirst({ where: { active: true } }),
-      prisma.site.findFirst({ where: assetData.location ? { name: assetData.location } : { active: true } }),
-      prisma.category.findFirst({ where: assetData.category ? { name: assetData.category } : { active: true } })
-    ]);
-    if (!company || !site || !category) throw new Error('Select a valid site and category.');
+    const targetCompanyId = tenantCompanyId || assetData.companyId || null;
+    const company = targetCompanyId
+      ? await prisma.company.findUnique({ where: { id: targetCompanyId } })
+      : await prisma.company.findFirst({ where: { active: true } });
+    if (!company) throw new Error('Select a valid company.');
+    const siteWhere = assetData.location ? { companyId: company.id, name: assetData.location } : { companyId: company.id, active: true };
+    const site = await prisma.site.findFirst({ where: siteWhere });
+    let category = assetData.category
+      ? await prisma.category.findFirst({ where: { companyId: company.id, name: assetData.category } })
+      : await prisma.category.findFirst({ where: { companyId: company.id, active: true } });
+    if (!category) {
+      category = assetData.category
+        ? await prisma.category.findFirst({ where: { companyId: null, name: assetData.category } })
+        : await prisma.category.findFirst({ where: { companyId: null, active: true } });
+    }
+    if (!site || !category) throw new Error('Select a valid site and category.');
     const assetNumber = assetData.assetNumber?.trim() || `AST-MAN-${randomUUID().slice(0, 8).toUpperCase()}`;
     const created = await prisma.asset.create({ data: {
       assetId: assetNumber, description: assetData.assetName.trim(),
@@ -717,21 +727,25 @@ class TaggingServiceStore {
       categoryId: category.id, companyId: company.id, siteId: site.id,
       lifecycleStatus: 'RECEIVED', condition: 'NEW'
     }});
-    const result = await this.getEligibleAssets({ assetNumber: created.assetId });
+    const result = await this.getEligibleAssets({ assetNumber: created.assetId, companyId: company.id });
     return result.find(asset => asset.id === created.id);
 
   }
 
   // Import Assets from File
-  async importAssets(rows = []) {
+  async importAssets(rows = [], tenantCompanyId = null, dataScopeFilter = null) {
     if (!isSqlServerConnected) throw new Error('Database is unavailable.');
     const assetNumbers = rows.map(row => String(row.assetNumber || '').trim()).filter(Boolean);
     const serialNumbers = rows.map(row => String(row.serialNumber || '').trim()).filter(Boolean);
+    const assetScopeFilter = tenantCompanyId ? { companyId: tenantCompanyId } : {};
     const existingRows = await prisma.asset.findMany({
-      where: { OR: [
-        ...(assetNumbers.length ? [{ assetId: { in: assetNumbers } }] : []),
-        ...(serialNumbers.length ? [{ serialNumber: { in: serialNumbers } }] : [])
-      ] },
+      where: {
+        ...assetScopeFilter,
+        OR: [
+          ...(assetNumbers.length ? [{ assetId: { in: assetNumbers } }] : []),
+          ...(serialNumbers.length ? [{ serialNumber: { in: serialNumbers } }] : [])
+        ]
+      },
       select: { id: true, assetId: true, serialNumber: true }
     });
     const byNumber = new Map(existingRows.map(asset => [asset.assetId, asset]));
@@ -757,8 +771,20 @@ class TaggingServiceStore {
     const newRows = rows.filter((_, index) => !rowAssetIds[index]);
     if (newRows.length) {
       const [categories, sites] = await Promise.all([
-        prisma.category.findMany({ where: { name: { in: newRows.map(row => row.category.trim()) } }, select: { name: true } }),
-        prisma.site.findMany({ where: { name: { in: newRows.map(row => row.location.trim()) } }, select: { name: true } })
+        prisma.category.findMany({
+          where: {
+            ...(tenantCompanyId ? { OR: [{ companyId: tenantCompanyId }, { companyId: null }] } : {}),
+            name: { in: newRows.map(row => row.category.trim()) }
+          },
+          select: { name: true }
+        }),
+        prisma.site.findMany({
+          where: {
+            ...assetScopeFilter,
+            name: { in: newRows.map(row => row.location.trim()) }
+          },
+          select: { name: true }
+        })
       ]);
       const validCategories = new Map(categories.map(category => [category.name.toLowerCase(), category.name]));
       const validSites = new Map(sites.map(site => [site.name.toLowerCase(), site.name]));
@@ -774,10 +800,10 @@ class TaggingServiceStore {
     }
     for (let index = 0; index < rows.length; index++) {
       if (rowAssetIds[index]) continue;
-      const created = await this.addManualAsset(rows[index]);
+      const created = await this.addManualAsset(rows[index], tenantCompanyId);
       rowAssetIds[index] = created.id;
     }
-    const mapped = await this.getEligibleAssets();
+    const mapped = await this.getEligibleAssets({ companyId: tenantCompanyId || '', dataScopeFilter });
     const byId = new Map(mapped.map(asset => [asset.id, asset]));
     const imported = rowAssetIds.map(id => byId.get(id));
     return {

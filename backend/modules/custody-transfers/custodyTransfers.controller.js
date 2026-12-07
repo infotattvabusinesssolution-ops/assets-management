@@ -2,12 +2,16 @@ import prisma from '../../config/prisma.js';
 import { CustodyTransfersService } from './custodyTransfers.service.js';
 import * as movementHistory from './movementHistory.service.js';
 
+function buildAssetScope(req) {
+  const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
+  return (req.dataScopeFilter && Object.keys(req.dataScopeFilter).length > 0)
+    ? req.dataScopeFilter
+    : (tenantCompanyId ? { companyId: tenantCompanyId } : {});
+}
+
 export async function getCustodyAssignments(req, res, next) {
   try {
-    const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
-    const assetScope = (req.dataScopeFilter && Object.keys(req.dataScopeFilter).length > 0)
-      ? req.dataScopeFilter
-      : (tenantCompanyId ? { companyId: tenantCompanyId } : {});
+    const assetScope = buildAssetScope(req);
     const where = Object.keys(assetScope).length > 0 ? { asset: assetScope } : {};
     const assignments = await prisma.custodyAssignment.findMany({
       where,
@@ -35,10 +39,7 @@ export async function getCustodyAssignments(req, res, next) {
 
 export async function getCustodyStats(req, res, next) {
   try {
-    const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
-    const assetScope = (req.dataScopeFilter && Object.keys(req.dataScopeFilter).length > 0)
-      ? req.dataScopeFilter
-      : (tenantCompanyId ? { companyId: tenantCompanyId } : {});
+    const assetScope = buildAssetScope(req);
     const assetFilter = Object.keys(assetScope).length > 0 ? { asset: assetScope } : {};
     const totalAssignments = await prisma.custodyAssignment.count({ where: assetFilter });
     const activeAssignments = await prisma.custodyAssignment.count({ where: { active: true, ...assetFilter } });
@@ -390,21 +391,21 @@ export async function updateTransfer(req, res, next) {
 
 export async function getMovementKpis(req, res, next) {
   try {
-    const kpis = await CustodyTransfersService.getKpis();
+    const kpis = await CustodyTransfersService.getKpis(buildAssetScope(req));
     res.json({ success: true, ...kpis });
   } catch (err) { next(err); }
 }
 
 export async function getMovementsAssets(req, res, next) {
   try {
-    const result = await CustodyTransfersService.getAssets(req.query);
+    const result = await CustodyTransfersService.getAssets({ ...req.query, assetScope: buildAssetScope(req) });
     res.json({ success: true, ...result });
   } catch (err) { next(err); }
 }
 
 export async function getMovementsAssetDetails(req, res, next) {
   try {
-    const asset = await CustodyTransfersService.getAssetById(req.params.id);
+    const asset = await CustodyTransfersService.getAssetById(req.params.id, buildAssetScope(req));
     if (!asset) return res.status(404).json({ success: false, message: 'Asset not found' });
     res.json({ success: true, asset });
   } catch (err) { next(err); }
@@ -433,7 +434,7 @@ export async function confirmTransferReceipt(req, res, next) {
 
 export async function getPendingApprovals(req, res, next) {
   try {
-    const approvals = await CustodyTransfersService.getPendingApprovals();
+    const approvals = await CustodyTransfersService.getPendingApprovals(buildAssetScope(req));
     res.json({ success: true, approvals });
   } catch (err) { next(err); }
 }
@@ -449,21 +450,21 @@ export async function processApproval(req, res, next) {
 
 export async function getRecentMovements(req, res, next) {
   try {
-    const recent = await CustodyTransfersService.getRecentMovements();
+    const recent = await CustodyTransfersService.getRecentMovements(buildAssetScope(req));
     res.json({ success: true, recent });
   } catch (err) { next(err); }
 }
 
 export async function getMovementHistory(req, res, next) {
   try {
-    const result = await movementHistory.getMovementHistory(req.query);
+    const result = await movementHistory.getMovementHistory(req.query, buildAssetScope(req));
     res.json({ success: true, ...result });
   } catch (err) { next(err); }
 }
 
 export async function getMovementDetailsById(req, res, next) {
   try {
-    const movement = await movementHistory.getMovementById(req.params.id);
+    const movement = await movementHistory.getMovementById(req.params.id, buildAssetScope(req));
     if (!movement) return res.status(404).json({ success: false, message: 'Movement record not found' });
     res.json({ success: true, movement });
   } catch (err) { next(err); }

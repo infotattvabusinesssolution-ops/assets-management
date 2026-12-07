@@ -983,7 +983,7 @@ async function ensureDataScopesColumnsMax() {
  * so live and local backends stay synced, falling back to data_rights_store.json
  * if DB is offline or contains a legacy _fileStored stub.
  */
-export async function getDataRightsForTarget(targetType, targetId) {
+export async function getDataRightsForTarget(targetType, targetId, tenantCompanyId = null) {
   if (!targetType || !targetId) return null;
 
   const pool = targetType === 'user' ? inMemoryDataRights.users : inMemoryDataRights.roles;
@@ -1037,9 +1037,21 @@ export async function getDataRightsForTarget(targetType, targetId) {
           }
         }
       } else if (targetType === 'role') {
-        const role = await prisma.role.findFirst({
-          where: { OR: [{ id: targetId }, { code: targetId }, { name: targetId }] }
-        });
+        const role = tenantCompanyId
+          ? (await prisma.role.findFirst({
+              where: {
+                OR: [
+                  { id: targetId, OR: [{ companyId: tenantCompanyId }, { companyId: null }] },
+                  { code: targetId, companyId: tenantCompanyId },
+                  { name: targetId, companyId: tenantCompanyId }
+                ]
+              }
+            })) || (await prisma.role.findFirst({
+              where: { companyId: null, OR: [{ code: targetId }, { name: targetId }] }
+            }))
+          : await prisma.role.findFirst({
+              where: { OR: [{ id: targetId }, { code: targetId }, { name: targetId }] }
+            });
         if (role && role.permissions) {
           try {
             const perms = typeof role.permissions === 'string' ? JSON.parse(role.permissions) : role.permissions;
@@ -1066,7 +1078,7 @@ export async function getDataRightsForTarget(targetType, targetId) {
 /**
  * Save data rights for a user or role
  */
-export async function saveDataRightsForTarget(targetType, targetId, rightsData) {
+export async function saveDataRightsForTarget(targetType, targetId, rightsData, tenantCompanyId = null) {
   if (!targetType || !targetId) {
     throw new Error('targetType and targetId are required');
   }
@@ -1141,9 +1153,21 @@ export async function saveDataRightsForTarget(targetType, targetId, rightsData) 
           });
         }
       } else if (targetType === 'role') {
-        const role = await prisma.role.findFirst({
-          where: { OR: [{ id: targetId }, { code: targetId }, { name: targetId }] }
-        });
+        const role = tenantCompanyId
+          ? (await prisma.role.findFirst({
+              where: {
+                OR: [
+                  { id: targetId, OR: [{ companyId: tenantCompanyId }, { companyId: null }] },
+                  { code: targetId, companyId: tenantCompanyId },
+                  { name: targetId, companyId: tenantCompanyId }
+                ]
+              }
+            })) || (await prisma.role.findFirst({
+              where: { companyId: null, OR: [{ code: targetId }, { name: targetId }] }
+            }))
+          : await prisma.role.findFirst({
+              where: { OR: [{ id: targetId }, { code: targetId }, { name: targetId }] }
+            });
         if (role) {
           let perms = {};
           try {
@@ -1201,19 +1225,19 @@ export async function getEffectiveDataRightsForUser(user) {
   const roleCode = user.role?.code || (typeof user.role === 'string' ? user.role : 'STANDARD');
   const roleId = user.roleId || user.role?.id || roleCode;
 
-  const userRights = await getDataRightsForTarget('user', userId);
+  const userRights = await getDataRightsForTarget('user', userId, user.companyId || null);
   if (userRights) {
     return userRights;
   }
 
   if (roleId) {
-    const roleRights = await getDataRightsForTarget('role', roleId);
+    const roleRights = await getDataRightsForTarget('role', roleId, user.companyId || null);
     if (roleRights) {
       return roleRights;
     }
   }
   if (roleCode && roleCode !== roleId) {
-    const roleRightsByCode = await getDataRightsForTarget('role', roleCode);
+    const roleRightsByCode = await getDataRightsForTarget('role', roleCode, user.companyId || null);
     if (roleRightsByCode) {
       return roleRightsByCode;
     }

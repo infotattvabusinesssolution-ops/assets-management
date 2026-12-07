@@ -357,7 +357,7 @@ export async function getDisposalSummary(req, res, next) {
             where: txWhere,
             select: { assetId: true, notes: true, payload: true, createdAt: true }
           }),
-          prisma.assetBookValue.findMany({ where: { bookType: 'CORPORATE' } }).catch(() => [])
+          prisma.assetBookValue.findMany({ where: { bookType: 'CORPORATE', ...(Object.keys(assetWhere).length > 0 ? { asset: assetWhere } : {}) } }).catch(() => [])
         ]);
 
         const bookValMap = new Map(bookValues.map(b => [b.assetId, b]));
@@ -490,15 +490,31 @@ export async function initiateDisposal(req, res, next) {
 
     if (isDbConnected()) {
       try {
+        const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
+        const scopeFilter = (req.dataScopeFilter && Object.keys(req.dataScopeFilter).length > 0)
+          ? req.dataScopeFilter
+          : (tenantCompanyId ? { companyId: tenantCompanyId } : {});
         const asset = await prisma.asset.findFirst({
           where: {
-            OR: [
-              { id: assetId },
-              { assetId: assetId }
+            AND: [
+              {
+                OR: [
+                  { id: assetId },
+                  { assetId: assetId }
+                ]
+              },
+              ...(Object.keys(scopeFilter).length > 0 ? [scopeFilter] : [])
             ]
           },
           include: { category: true, company: true, site: true }
         });
+
+        if (!asset) {
+          return res.status(404).json({
+            success: false,
+            message: 'Asset not found or outside your access scope.'
+          });
+        }
 
         if (asset) {
           if (asset.lifecycleStatus === 'DISPOSED' || asset.lifecycleStatus === 'RETIRED' || asset.active === false) {

@@ -29,6 +29,46 @@ export async function getDataRightsHierarchy(req, res) {
   }
 }
 
+async function verifyTargetBelongsToTenant(targetType, targetId, req) {
+  const tenantCompanyId = req.tenantCompanyId || req.user?.companyId || req.user?.company?.id || null;
+  const isPlatformSuperAdmin = req.user?.role?.code === 'SUPER_ADMIN' || req.user?.role?.code === 'PLATFORM_SUPER_ADMIN';
+  if (isPlatformSuperAdmin || !tenantCompanyId || !isSqlServerConnected) {
+    return { allowed: true, tenantCompanyId, isPlatformSuperAdmin, resolvedId: targetId };
+  }
+
+  if (targetType === 'user') {
+    const targetUser = await prisma.user.findFirst({
+      where: { OR: [{ id: targetId }, { username: targetId }] },
+      select: { id: true, companyId: true }
+    }).catch(() => null);
+    if (targetUser && targetUser.companyId && targetUser.companyId !== tenantCompanyId) {
+      return { allowed: false, message: 'Access denied: user belongs to another company.' };
+    }
+    return { allowed: true, tenantCompanyId, isPlatformSuperAdmin, resolvedId: targetUser?.id || targetId };
+  }
+
+  const targetRole =
+    await prisma.role.findFirst({
+      where: {
+        OR: [
+          { id: targetId },
+          { code: targetId, companyId: tenantCompanyId },
+          { name: targetId, companyId: tenantCompanyId }
+        ]
+      },
+      select: { id: true, companyId: true }
+    }).catch(() => null)
+    || await prisma.role.findFirst({
+      where: { OR: [{ code: targetId, companyId: null }, { name: targetId, companyId: null }] },
+      select: { id: true, companyId: true }
+    }).catch(() => null);
+
+  if (targetRole && targetRole.companyId && targetRole.companyId !== tenantCompanyId) {
+    return { allowed: false, message: 'Access denied: role belongs to another company.' };
+  }
+  return { allowed: true, tenantCompanyId, isPlatformSuperAdmin, resolvedId: targetRole?.id || targetId };
+}
+
 export async function getDataRights(req, res) {
   try {
     const targetType = req.query.targetType || (req.query.userId ? 'user' : (req.query.roleId ? 'role' : 'user'));
@@ -38,7 +78,13 @@ export async function getDataRights(req, res) {
       return res.status(400).json({ success: false, message: 'Target ID is required' });
     }
 
-    const rights = await getDataRightsForTarget(targetType, targetId);
+    const accessCheck = await verifyTargetBelongsToTenant(targetType, targetId, req);
+    if (!accessCheck.allowed) {
+      return res.status(403).json({ success: false, message: accessCheck.message });
+    }
+
+    const resolvedTargetId = accessCheck.resolvedId || targetId;
+    const rights = await getDataRightsForTarget(targetType, resolvedTargetId, accessCheck.isPlatformSuperAdmin ? null : accessCheck.tenantCompanyId);
 
     const fallback = {
       allAccess: true,
@@ -76,8 +122,8 @@ export async function getDataRights(req, res) {
           const roleId = targetUser.roleId || targetUser.role?.id;
           const roleCode = targetUser.role?.code;
           const roleRights =
-            (roleId ? await getDataRightsForTarget('role', roleId) : null) ||
-            (roleCode ? await getDataRightsForTarget('role', roleCode) : null);
+            (roleId ? await getDataRightsForTarget('role', roleId, accessCheck.isPlatformSuperAdmin ? null : accessCheck.tenantCompanyId) : null) ||
+            (roleCode ? await getDataRightsForTarget('role', roleCode, accessCheck.isPlatformSuperAdmin ? null : accessCheck.tenantCompanyId) : null);
           if (roleRights) {
             effectiveRights = roleRights;
             effectiveSource = 'role';
@@ -128,8 +174,14 @@ export async function saveDataRights(req, res) {
       return res.status(400).json({ success: false, message: 'Target ID (user or role) is required' });
     }
 
-    const tenantCompanyId = req.tenantCompanyId || req.user?.companyId || req.user?.company?.id || null;
-    const isPlatformSuperAdmin = req.user?.role?.code === 'SUPER_ADMIN' || req.user?.role?.code === 'PLATFORM_SUPER_ADMIN';
+    const accessCheck = await verifyTargetBelongsToTenant(targetType, targetId, req);
+    if (!accessCheck.allowed) {
+      return res.status(403).json({ success: false, message: accessCheck.message });
+    }
+
+    const tenantCompanyId = accessCheck.tenantCompanyId;
+    const isPlatformSuperAdmin = accessCheck.isPlatformSuperAdmin;
+    const resolvedTargetId = accessCheck.resolvedId || targetId;
 
     // Lock non-platform admins to their own company
     let safeScopes = Array.isArray(scopes) ? scopes : [];
@@ -140,7 +192,7 @@ export async function saveDataRights(req, res) {
       safeCompanyIds = safeCompanyIds.filter(cid => cid === tenantCompanyId);
     }
 
-    const saved = await saveDataRightsForTarget(targetType, targetId, {
+    const saved = await saveDataRightsForTarget(targetType, resolvedTargetId, {
       allAccess: Boolean(allAccess),
       scopes: safeScopes,
       taxonomyScopes: Array.isArray(taxonomyScopes) ? taxonomyScopes : [],

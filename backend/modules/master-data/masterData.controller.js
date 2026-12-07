@@ -36,6 +36,23 @@ function filterSubCategoriesByDataRights(list, req) {
   );
 }
 
+const escapeSql = (val) => String(val ?? '').replace(/'/g, "''");
+
+function sqlCompanyClause(companyId, prefix = 'AND') {
+  if (!companyId) return '';
+  return `${prefix} companyId = '${escapeSql(companyId)}'`;
+}
+
+function sqlLookupIdOrCode(idOrCode, tenantCompanyId, codeCol = 'code') {
+  const safe = escapeSql(idOrCode);
+  return `(id = '${safe}' OR (${codeCol} = '${safe}'${tenantCompanyId ? ` AND companyId = '${escapeSql(tenantCompanyId)}'` : ''}))`;
+}
+
+function matchesCompany(item, ownerCompanyId) {
+  if (!ownerCompanyId) return true;
+  return item?.companyId === ownerCompanyId;
+}
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -542,14 +559,29 @@ export async function getAssetGroups(req, res, next) {
       }
     }
 
-    let assetCount = 0;
+    const groupAssetCounts = new Map();
     try {
       if (isDbConnected()) {
-        assetCount = await prisma.asset.count().catch(() => 0);
+        const assetWhere = tenantCompanyId ? `WHERE a.companyId = '${escapeSql(tenantCompanyId)}'` : '';
+        const groupedAssets = await prisma.$queryRawUnsafe(`
+          SELECT sg.assetGroupId, COUNT(DISTINCT a.id) as cnt
+          FROM assets a
+          LEFT JOIN categories c ON a.categoryId = c.id
+          LEFT JOIN asset_sub_groups sg ON (c.assetSubGroupId = sg.id OR a.assetClassId = sg.id)
+          ${assetWhere ? `${assetWhere} AND sg.assetGroupId IS NOT NULL` : 'WHERE sg.assetGroupId IS NOT NULL'}
+          GROUP BY sg.assetGroupId
+        `).catch(() => []);
+        if (Array.isArray(groupedAssets)) {
+          for (const gRow of groupedAssets) {
+            if (gRow.assetGroupId) {
+              groupAssetCounts.set(gRow.assetGroupId, Number(gRow.cnt || 0));
+            }
+          }
+        }
       }
     } catch (e) {}
 
-    let dbGroups = rows.map((r, index) => {
+    let dbGroups = rows.map((r) => {
       const isAct = r.active === true || r.active === 1;
       const typeLabel = r.assetType === 'Physical'
         ? 'Physical Tangible'
@@ -557,8 +589,7 @@ export async function getAssetGroups(req, res, next) {
           ? 'Intangible / Digital'
           : 'Both (Physical & Intangible)';
 
-      const weights = [0.35, 0.22, 0.15, 0.10, 0.08, 0.04, 0.03, 0.02, 0.01, 0.00];
-      const groupAssets = Math.round(assetCount * (weights[index] || 0.02));
+      const groupAssets = groupAssetCounts.get(r.id) || 0;
 
       return {
         id: r.id,
@@ -568,7 +599,7 @@ export async function getAssetGroups(req, res, next) {
         description: r.description || '',
         assetType: r.assetType || 'Both',
         assetTypeLabel: typeLabel,
-        totalAssets: groupAssets || 0,
+        totalAssets: groupAssets,
         status: isAct ? 'Active' : 'Inactive',
         active: isAct,
         createdBy: 'Admin',
@@ -721,54 +752,64 @@ export async function updateAssetGroup(req, res, next) {
     const { code, name, description, assetType, status } = req.body;
     const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
 
-    if (tenantCompanyId && isDbConnected()) {
+    let dbExistingRec = null;
+    if (isDbConnected()) {
       try {
-        const rows = await prisma.$queryRawUnsafe(`SELECT * FROM asset_groups WHERE id = '${id.replace(/'/g, "''")}' OR code = '${id.replace(/'/g, "''")}'`);
+        const rows = await prisma.$queryRawUnsafe(`
+          SELECT * FROM asset_groups
+          WHERE ${sqlLookupIdOrCode(id, tenantCompanyId)}
+          ORDER BY CASE WHEN id = '${escapeSql(id)}' THEN 0 ELSE 1 END
+        `);
         if (rows && rows.length > 0) {
-          const existingRec = rows[0];
-          if (existingRec.companyId && existingRec.companyId !== tenantCompanyId) {
-            return res.status(403).json({ success: false, message: 'Access denied: record belongs to another company.' });
-          }
-          if (!existingRec.companyId && req.user?.role?.code !== 'SUPER_ADMIN') {
-            return res.status(403).json({ success: false, message: 'Cannot modify system default asset groups.' });
+          dbExistingRec = rows[0];
+          if (tenantCompanyId) {
+            if (dbExistingRec.companyId && dbExistingRec.companyId !== tenantCompanyId) {
+              return res.status(403).json({ success: false, message: 'Access denied: record belongs to another company.' });
+            }
+            if (!dbExistingRec.companyId && req.user?.role?.code !== 'SUPER_ADMIN') {
+              return res.status(403).json({ success: false, message: 'Cannot modify system default asset groups.' });
+            }
           }
         }
       } catch (_) {}
     }
 
-    const memIndex = memoryAssetGroups.findIndex(g => g.id === id);
-    const cleanCode = code ? code.trim().toUpperCase() : (memIndex !== -1 ? memoryAssetGroups[memIndex].code : 'GRP');
-    const cleanName = (name || '').trim();
+    const memIndex = memoryAssetGroups.findIndex(g =>
+      g.id === id || (g.code === id && (!tenantCompanyId || g.companyId === tenantCompanyId || !g.companyId))
+    );
+    const targetId = dbExistingRec?.id || (memIndex !== -1 ? memoryAssetGroups[memIndex].id : id);
+    const ownerCompanyId = dbExistingRec?.companyId || (memIndex !== -1 ? memoryAssetGroups[memIndex].companyId : null) || tenantCompanyId || null;
+    const companyWhere = sqlCompanyClause(ownerCompanyId);
+    const cleanCode = code ? code.trim().toUpperCase() : (dbExistingRec?.code || (memIndex !== -1 ? memoryAssetGroups[memIndex].code : 'GRP'));
+    const cleanName = (name || dbExistingRec?.name || (memIndex !== -1 ? memoryAssetGroups[memIndex].name : '') || '').trim();
     const isAct = status ? (status === 'Inactive' ? 0 : 1) : 1;
     const cleanType = assetType || 'Both';
-    const cleanDesc = description ? `'${description.replace(/'/g, "''")}'` : 'NULL';
+    const cleanDesc = description ? `'${escapeSql(description)}'` : 'NULL';
 
-    const tenantAssetGroups = tenantCompanyId
-      ? memoryAssetGroups.filter(g => g.companyId === tenantCompanyId)
+    const tenantAssetGroups = ownerCompanyId
+      ? memoryAssetGroups.filter(g => g.companyId === ownerCompanyId)
       : memoryAssetGroups;
 
-    if (cleanCode && tenantAssetGroups.some(g => g.id !== id && (g.code || '').toUpperCase() === cleanCode)) {
+    if (cleanCode && tenantAssetGroups.some(g => g.id !== targetId && (g.code || '').toUpperCase() === cleanCode)) {
       return res.status(409).json({ success: false, message: `Asset Group code "${cleanCode}" already exists. Duplicate codes are not allowed.` });
     }
-    if (cleanName && tenantAssetGroups.some(g => g.id !== id && (g.name || '').toLowerCase() === cleanName.toLowerCase())) {
+    if (cleanName && tenantAssetGroups.some(g => g.id !== targetId && (g.name || '').toLowerCase() === cleanName.toLowerCase())) {
       return res.status(409).json({ success: false, message: `Asset Group name "${cleanName}" already exists. Duplicate names are not allowed.` });
     }
 
     if (isDbConnected() && (cleanCode || cleanName)) {
       try {
         if (cleanCode) {
-          const codeTenantFilter = tenantCompanyId ? `AND companyId = '${String(tenantCompanyId).replace(/'/g, "''")}'` : '';
           const dupCode = await prisma.$queryRawUnsafe(
-            `SELECT id FROM asset_groups WHERE id != '${id.replace(/'/g, "''")}' AND UPPER(code) = '${cleanCode.replace(/'/g, "''")}' ${codeTenantFilter}`
+            `SELECT id FROM asset_groups WHERE id != '${escapeSql(targetId)}' AND UPPER(code) = '${escapeSql(cleanCode)}' ${companyWhere}`
           );
           if (Array.isArray(dupCode) && dupCode.length > 0) {
             return res.status(409).json({ success: false, message: `Another Asset Group with code "${cleanCode}" already exists.` });
           }
         }
         if (cleanName) {
-          const tenantFilter = tenantCompanyId ? `AND (companyId = '${tenantCompanyId}' OR companyId IS NULL)` : '';
           const dupName = await prisma.$queryRawUnsafe(
-            `SELECT id FROM asset_groups WHERE id != '${id.replace(/'/g, "''")}' AND UPPER(name) = '${cleanName.toUpperCase().replace(/'/g, "''")}' ${tenantFilter}`
+            `SELECT id FROM asset_groups WHERE id != '${escapeSql(targetId)}' AND UPPER(name) = '${escapeSql(cleanName.toUpperCase())}' ${companyWhere}`
           );
           if (Array.isArray(dupName) && dupName.length > 0) {
             return res.status(409).json({ success: false, message: `Another Asset Group with name "${cleanName}" already exists.` });
@@ -783,22 +824,26 @@ export async function updateAssetGroup(req, res, next) {
       try {
         await prisma.$executeRawUnsafe(`
           UPDATE asset_groups
-          SET code = '${cleanCode}',
-              name = '${cleanName.replace(/'/g, "''")}',
+          SET code = '${escapeSql(cleanCode)}',
+              name = '${escapeSql(cleanName)}',
               description = ${cleanDesc},
-              assetType = '${cleanType}',
+              assetType = '${escapeSql(cleanType)}',
               active = ${isAct},
               updatedAt = CURRENT_TIMESTAMP
-          WHERE id = '${id.replace(/'/g, "''")}'
+          WHERE id = '${escapeSql(targetId)}' ${companyWhere}
         `);
 
-        // Cascade deactivation to asset_sub_groups, categories, and sub_categories
+        // Cascade deactivation to asset_sub_groups, categories, and sub_categories within the same company
         if (isAct === 0) {
+          const sgWhereParts = [`assetGroupId = '${escapeSql(targetId)}'`];
+          if (cleanCode) sgWhereParts.push(`assetGroupId = '${escapeSql(cleanCode)}'`);
+          if (cleanName) sgWhereParts.push(`assetGroupName = '${escapeSql(cleanName)}'`);
+          const sgWhere = `(${sgWhereParts.join(' OR ')}) ${companyWhere}`;
+
           await prisma.$executeRawUnsafe(`
             UPDATE asset_sub_groups
             SET active = 0, updatedAt = CURRENT_TIMESTAMP
-            WHERE assetGroupId = '${id.replace(/'/g, "''")}'
-               OR assetGroupName = '${cleanName.replace(/'/g, "''")}'
+            WHERE ${sgWhere}
           `).catch(e => console.warn('Cascade deactivation to asset_sub_groups error:', e.message));
 
           await prisma.$executeRawUnsafe(`
@@ -806,21 +851,18 @@ export async function updateAssetGroup(req, res, next) {
             SET active = 0
             WHERE assetSubGroupId IN (
               SELECT id FROM asset_sub_groups
-              WHERE assetGroupId = '${id.replace(/'/g, "''")}'
-                 OR assetGroupName = '${cleanName.replace(/'/g, "''")}'
-            )
+              WHERE ${sgWhere}
+            ) ${companyWhere}
           `).catch(e => console.warn('Cascade deactivation to categories error:', e.message));
 
           await prisma.$executeRawUnsafe(`
             UPDATE sub_categories
             SET active = 0, updatedAt = CURRENT_TIMESTAMP
-            WHERE assetGroupId = '${id.replace(/'/g, "''")}'
-               OR assetGroupName = '${cleanName.replace(/'/g, "''")}'
+            WHERE (${sgWhereParts.join(' OR ')}
                OR assetSubGroupId IN (
                  SELECT id FROM asset_sub_groups
-                 WHERE assetGroupId = '${id.replace(/'/g, "''")}'
-                    OR assetGroupName = '${cleanName.replace(/'/g, "''")}'
-               )
+                 WHERE ${sgWhere}
+               )) ${companyWhere}
           `).catch(e => console.warn('Cascade deactivation to sub_categories error:', e.message));
         }
       } catch (dbErr) {
@@ -833,7 +875,7 @@ export async function updateAssetGroup(req, res, next) {
         const fileSubGroups = readAssetSubGroupsFromFile();
         let sgChanged = false;
         fileSubGroups.forEach(s => {
-          if (s.assetGroupId === id || s.assetGroupName === cleanName || s.groupName === cleanName) {
+          if (matchesCompany(s, ownerCompanyId) && (s.assetGroupId === targetId || (cleanName && (s.assetGroupName === cleanName || s.groupName === cleanName)))) {
             s.active = false;
             s.status = 'Inactive';
             sgChanged = true;
@@ -844,7 +886,7 @@ export async function updateAssetGroup(req, res, next) {
         const fileSubCats = readSubCategoriesFromFile();
         let scChanged = false;
         fileSubCats.forEach(sc => {
-          if (sc.assetGroupId === id || sc.assetGroupName === cleanName || sc.groupName === cleanName) {
+          if (matchesCompany(sc, ownerCompanyId) && (sc.assetGroupId === targetId || (cleanName && (sc.assetGroupName === cleanName || sc.groupName === cleanName)))) {
             sc.active = false;
             sc.status = 'Inactive';
             scChanged = true;
@@ -857,7 +899,8 @@ export async function updateAssetGroup(req, res, next) {
     }
 
     const updatedGroup = {
-      id,
+      id: targetId,
+      companyId: ownerCompanyId,
       code: cleanCode,
       name: cleanName,
       description: description || '',
@@ -890,10 +933,16 @@ export async function deleteAssetGroup(req, res, next) {
     const deactivateOnly = action === 'deactivate';
     const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
 
-    let group = memoryAssetGroups.find(g => (g.id === id || g.code === id) && (!tenantCompanyId || g.companyId === tenantCompanyId || !g.companyId));
+    let group = memoryAssetGroups.find(g =>
+      g.id === id || (g.code === id && (!tenantCompanyId || g.companyId === tenantCompanyId || !g.companyId))
+    );
     if (isDbConnected()) {
       try {
-        const rows = await prisma.$queryRawUnsafe(`SELECT * FROM asset_groups WHERE id = '${id.replace(/'/g, "''")}' OR code = '${id.replace(/'/g, "''")}'`);
+        const rows = await prisma.$queryRawUnsafe(`
+          SELECT * FROM asset_groups
+          WHERE ${sqlLookupIdOrCode(id, tenantCompanyId)}
+          ORDER BY CASE WHEN id = '${escapeSql(id)}' THEN 0 ELSE 1 END
+        `);
         if (rows && rows.length > 0) {
           const dbGroup = rows[0];
           if (tenantCompanyId && dbGroup.companyId && dbGroup.companyId !== tenantCompanyId) {
@@ -907,30 +956,40 @@ export async function deleteAssetGroup(req, res, next) {
       } catch (_) {}
     }
 
+    const targetId = group?.id || id;
+    const ownerCompanyId = group?.companyId || tenantCompanyId || null;
     const groupName = (req.query.name || req.body?.name || group?.name || '').trim();
     const groupCode = (req.query.code || req.body?.code || group?.code || '').trim();
+    const companyWhere = sqlCompanyClause(ownerCompanyId);
 
-    // Check child dependencies:
+    // Check child dependencies strictly within the owner company
     // 1. Asset Sub Groups
     let subGroupsCount = 0;
     try {
       const fileSubGroups = readAssetSubGroupsFromFile();
       const matchedFileSubGroups = fileSubGroups.filter(s =>
-        (s.assetGroupId && (s.assetGroupId === id || s.assetGroupId === groupCode)) ||
-        (groupName && s.assetGroupName && s.assetGroupName.trim().toLowerCase() === groupName.toLowerCase()) ||
-        (groupName && s.groupName && s.groupName.trim().toLowerCase() === groupName.toLowerCase()) ||
-        (groupCode && s.groupCode && s.groupCode.trim().toLowerCase() === groupCode.toLowerCase())
+        matchesCompany(s, ownerCompanyId) && (
+          (s.assetGroupId && (s.assetGroupId === targetId || s.assetGroupId === id || (groupCode && s.assetGroupId === groupCode))) ||
+          (groupName && s.assetGroupName && s.assetGroupName.trim().toLowerCase() === groupName.toLowerCase()) ||
+          (groupName && s.groupName && s.groupName.trim().toLowerCase() === groupName.toLowerCase()) ||
+          (groupCode && s.groupCode && s.groupCode.trim().toLowerCase() === groupCode.toLowerCase())
+        )
       );
       subGroupsCount = matchedFileSubGroups.length;
     } catch (_) {}
 
     if (isDbConnected()) {
       try {
+        const matchParts = [`assetGroupId = '${escapeSql(targetId)}'`];
+        if (id !== targetId) matchParts.push(`assetGroupId = '${escapeSql(id)}'`);
+        if (groupCode) matchParts.push(`assetGroupId = '${escapeSql(groupCode)}'`);
+        if (groupName) {
+          matchParts.push(`(assetGroupName IS NOT NULL AND (assetGroupName = '${escapeSql(groupName)}' OR UPPER(assetGroupName) = '${escapeSql(groupName.toUpperCase())}'))`);
+        }
         const dbSg = await prisma.$queryRawUnsafe(`
           SELECT COUNT(*) as cnt FROM asset_sub_groups
-          WHERE assetGroupId = '${id.replace(/'/g, "''")}'
-             OR assetGroupId = '${groupCode.replace(/'/g, "''")}'
-             OR (assetGroupName IS NOT NULL AND (assetGroupName = '${groupName.replace(/'/g, "''")}' OR UPPER(assetGroupName) = '${groupName.toUpperCase().replace(/'/g, "''")}'))
+          WHERE (${matchParts.join(' OR ')})
+          ${companyWhere}
         `);
         const dbCount = Number(dbSg?.[0]?.cnt || 0);
         if (dbCount > subGroupsCount) subGroupsCount = dbCount;
@@ -939,14 +998,21 @@ export async function deleteAssetGroup(req, res, next) {
       }
     }
 
-    // 2. Assets directly linked (if any)
+    // 2. Assets linked under this group (via asset_sub_groups / categories within owner company)
     let assetsCount = 0;
     if (isDbConnected()) {
       try {
+        const sgMatchParts = [`sg.assetGroupId = '${escapeSql(targetId)}'`];
+        if (id !== targetId) sgMatchParts.push(`sg.assetGroupId = '${escapeSql(id)}'`);
+        if (groupCode) sgMatchParts.push(`sg.assetGroupId = '${escapeSql(groupCode)}'`);
+        const sgScope = ownerCompanyId ? `AND sg.companyId = '${escapeSql(ownerCompanyId)}'` : '';
+        const assetScope = ownerCompanyId ? `AND a.companyId = '${escapeSql(ownerCompanyId)}'` : '';
         const assetRows = await prisma.$queryRawUnsafe(`
-          SELECT COUNT(*) as cnt FROM assets
-          WHERE assetGroupId = '${id.replace(/'/g, "''")}'
-             OR assetGroupId = '${groupCode.replace(/'/g, "''")}'
+          SELECT COUNT(DISTINCT a.id) as cnt
+          FROM assets a
+          LEFT JOIN categories c ON a.categoryId = c.id
+          INNER JOIN asset_sub_groups sg ON (c.assetSubGroupId = sg.id OR a.assetClassId = sg.id)
+          WHERE (${sgMatchParts.join(' OR ')}) ${sgScope} ${assetScope}
         `);
         assetsCount = Number(assetRows?.[0]?.cnt || 0);
       } catch (_) {}
@@ -972,40 +1038,37 @@ export async function deleteAssetGroup(req, res, next) {
     if (deactivateOnly) {
       if (isDbConnected()) {
         try {
+          const sgCascadeParts = [`assetGroupId = '${escapeSql(targetId)}'`];
+          if (groupCode) sgCascadeParts.push(`assetGroupId = '${escapeSql(groupCode)}'`);
+          if (groupName) sgCascadeParts.push(`assetGroupName = '${escapeSql(groupName)}'`);
+          const sgWhere = `(${sgCascadeParts.join(' OR ')}) ${companyWhere}`;
+
           await prisma.$executeRawUnsafe(`
             UPDATE asset_groups
             SET active = 0, status = 'Inactive', updatedAt = CURRENT_TIMESTAMP
-            WHERE id = '${id.replace(/'/g, "''")}' OR code = '${id.replace(/'/g, "''")}'
+            WHERE id = '${escapeSql(targetId)}' ${companyWhere}
           `);
           await prisma.$executeRawUnsafe(`
             UPDATE asset_sub_groups
             SET active = 0, updatedAt = CURRENT_TIMESTAMP
-            WHERE assetGroupId = '${id.replace(/'/g, "''")}'
-               OR assetGroupId = '${groupCode.replace(/'/g, "''")}'
-               OR assetGroupName = '${groupName.replace(/'/g, "''")}'
+            WHERE ${sgWhere}
           `).catch(() => null);
           await prisma.$executeRawUnsafe(`
             UPDATE categories
             SET active = 0
             WHERE assetSubGroupId IN (
               SELECT id FROM asset_sub_groups
-              WHERE assetGroupId = '${id.replace(/'/g, "''")}'
-                 OR assetGroupId = '${groupCode.replace(/'/g, "''")}'
-                 OR assetGroupName = '${groupName.replace(/'/g, "''")}'
-            )
+              WHERE ${sgWhere}
+            ) ${companyWhere}
           `).catch(() => null);
           await prisma.$executeRawUnsafe(`
             UPDATE sub_categories
             SET active = 0, updatedAt = CURRENT_TIMESTAMP
-            WHERE assetGroupId = '${id.replace(/'/g, "''")}'
-               OR assetGroupId = '${groupCode.replace(/'/g, "''")}'
-               OR assetGroupName = '${groupName.replace(/'/g, "''")}'
+            WHERE (${sgWhere}
                OR assetSubGroupId IN (
                  SELECT id FROM asset_sub_groups
-                 WHERE assetGroupId = '${id.replace(/'/g, "''")}'
-                    OR assetGroupId = '${groupCode.replace(/'/g, "''")}'
-                    OR assetGroupName = '${groupName.replace(/'/g, "''")}'
-               )
+                 WHERE ${sgWhere}
+               )) ${companyWhere}
           `).catch(() => null);
         } catch (_) {}
       }
@@ -1013,7 +1076,7 @@ export async function deleteAssetGroup(req, res, next) {
         const fileSubGroups = readAssetSubGroupsFromFile();
         let sgChanged = false;
         fileSubGroups.forEach(s => {
-          if (s.assetGroupId === id || s.assetGroupId === groupCode || s.assetGroupName === groupName || s.groupName === groupName) {
+          if (matchesCompany(s, ownerCompanyId) && (s.assetGroupId === targetId || (groupCode && s.assetGroupId === groupCode) || (groupName && (s.assetGroupName === groupName || s.groupName === groupName)))) {
             s.active = false;
             s.status = 'Inactive';
             sgChanged = true;
@@ -1024,7 +1087,7 @@ export async function deleteAssetGroup(req, res, next) {
         const fileSubCats = readSubCategoriesFromFile();
         let scChanged = false;
         fileSubCats.forEach(sc => {
-          if (sc.assetGroupId === id || sc.assetGroupId === groupCode || sc.assetGroupName === groupName || sc.groupName === groupName) {
+          if (matchesCompany(sc, ownerCompanyId) && (sc.assetGroupId === targetId || (groupCode && sc.assetGroupId === groupCode) || (groupName && (sc.assetGroupName === groupName || sc.groupName === groupName)))) {
             sc.active = false;
             sc.status = 'Inactive';
             scChanged = true;
@@ -1033,7 +1096,7 @@ export async function deleteAssetGroup(req, res, next) {
         if (scChanged) writeSubCategoriesToFile(fileSubCats);
       } catch (_) {}
 
-      memoryAssetGroups = memoryAssetGroups.map(g => (g.id === id || g.code === id) ? { ...g, active: false, status: 'Inactive' } : g);
+      memoryAssetGroups = memoryAssetGroups.map(g => (g.id === targetId && matchesCompany(g, ownerCompanyId)) ? { ...g, active: false, status: 'Inactive' } : g);
       return res.json({
         success: true,
         deactivated: true,
@@ -1047,19 +1110,14 @@ export async function deleteAssetGroup(req, res, next) {
         await prisma.$executeRawUnsafe(`
           UPDATE asset_sub_groups
           SET assetGroupId = NULL
-          WHERE assetGroupId = '${id.replace(/'/g, "''")}'
+          WHERE assetGroupId = '${escapeSql(targetId)}' ${companyWhere}
         `).catch(() => null);
-        await prisma.$executeRawUnsafe(`
-          UPDATE assets
-          SET assetGroupId = NULL
-          WHERE assetGroupId = '${id.replace(/'/g, "''")}'
-        `).catch(() => null);
-        await prisma.$executeRawUnsafe(`DELETE FROM asset_groups WHERE id = '${id.replace(/'/g, "''")}' OR code = '${id.replace(/'/g, "''")}'`);
+        await prisma.$executeRawUnsafe(`DELETE FROM asset_groups WHERE id = '${escapeSql(targetId)}' ${companyWhere}`);
       } catch (dbErr) {
         console.warn('DB delete skipped:', dbErr.message);
       }
     }
-    memoryAssetGroups = memoryAssetGroups.filter(g => g.id !== id && g.code !== id);
+    memoryAssetGroups = memoryAssetGroups.filter(g => !(g.id === targetId && matchesCompany(g, ownerCompanyId)));
     res.json({ success: true, hardDeleted: true, message: 'Asset Group permanently deleted from database.' });
   } catch (err) { next(err); }
 }
@@ -1679,37 +1737,52 @@ export async function updateSite(req, res, next) {
     const { id } = req.params;
     const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
 
-    if (tenantCompanyId && isDbConnected()) {
+    let dbSite = null;
+    if (isDbConnected()) {
       try {
-        const rows = await prisma.$queryRawUnsafe(`SELECT TOP 1 companyId FROM sites WHERE id = '${id.replace(/'/g, "''")}' OR code = '${id.replace(/'/g, "''")}'`);
-        if (rows && rows.length > 0 && rows[0].companyId && rows[0].companyId !== tenantCompanyId) {
-          return res.status(403).json({ success: false, message: 'Access denied: site belongs to another company.' });
+        const rows = await prisma.$queryRawUnsafe(`
+          SELECT TOP 1 * FROM sites
+          WHERE ${sqlLookupIdOrCode(id, tenantCompanyId)}
+          ORDER BY CASE WHEN id = '${escapeSql(id)}' THEN 0 ELSE 1 END
+        `);
+        if (rows && rows.length > 0) {
+          dbSite = rows[0];
+          if (tenantCompanyId && dbSite.companyId && dbSite.companyId !== tenantCompanyId) {
+            return res.status(403).json({ success: false, message: 'Access denied: site belongs to another company.' });
+          }
         }
       } catch (_) {}
     }
 
     const { code, name, type, locationLevel1, locationLevel2, locationLevel3, locationLevel4, level, parentLocation, city, country, address, postalCode, active, status } = req.body;
 
-    const idx = inMemoryLocations.findIndex(l => l.id === id || l.code === id);
+    const idx = inMemoryLocations.findIndex(l =>
+      l.id === id || (l.code === id && (!tenantCompanyId || l.companyId === tenantCompanyId || !l.companyId))
+    );
     if (idx !== -1 && tenantCompanyId && inMemoryLocations[idx].companyId && inMemoryLocations[idx].companyId !== tenantCompanyId) {
       return res.status(403).json({ success: false, message: 'Access denied: site belongs to another company.' });
     }
-    if (idx === -1) return res.status(404).json({ success: false, message: 'Location not found' });
+    if (idx === -1 && !dbSite) return res.status(404).json({ success: false, message: 'Location not found' });
 
-    const cleanCode = code ? code.trim().toUpperCase() : inMemoryLocations[idx].code;
-    const cleanName = name ? name.trim() : inMemoryLocations[idx].name;
-    const cleanType = type !== undefined ? (type === 'External' ? 'External' : 'Internal') : inMemoryLocations[idx].type;
-    const cleanLevel = level !== undefined && ['Level 1', 'Level 2', 'Level 3', 'Level 4'].includes(level) ? level : inMemoryLocations[idx].level;
-    const cleanParent = (cleanLevel === 'Level 1' || parentLocation === '-') ? '-' : (parentLocation ? parentLocation.trim() : inMemoryLocations[idx].parentLocation);
-    const isAct = active !== undefined ? Boolean(active) : (status !== undefined ? status === 'Active' : inMemoryLocations[idx].active);
-    const cleanLvl1 = locationLevel1 !== undefined ? locationLevel1.trim() : (inMemoryLocations[idx].locationLevel1 || '');
-    const cleanLvl2 = locationLevel2 !== undefined ? locationLevel2.trim() : (inMemoryLocations[idx].locationLevel2 || '');
-    const cleanLvl3 = locationLevel3 !== undefined ? locationLevel3.trim() : (inMemoryLocations[idx].locationLevel3 || '');
-    const cleanLvl4 = locationLevel4 !== undefined ? locationLevel4.trim() : (inMemoryLocations[idx].locationLevel4 || '');
-    const cleanAddress = address !== undefined ? address.trim() : (inMemoryLocations[idx].address || '');
+    const existingLoc = idx !== -1 ? inMemoryLocations[idx] : dbSite;
+    const targetId = existingLoc?.id || id;
+    const ownerCompanyId = existingLoc?.companyId || tenantCompanyId || null;
+    const companyWhere = sqlCompanyClause(ownerCompanyId);
 
-    const dup = inMemoryLocations.find(l => (l.id !== id && l.code !== id) && (!tenantCompanyId || l.companyId === tenantCompanyId) && (
-      (cleanCode && l.code && l.code.toUpperCase() === cleanCode) || 
+    const cleanCode = code ? code.trim().toUpperCase() : existingLoc.code;
+    const cleanName = name ? name.trim() : existingLoc.name;
+    const cleanType = type !== undefined ? (type === 'External' ? 'External' : 'Internal') : existingLoc.type;
+    const cleanLevel = level !== undefined && ['Level 1', 'Level 2', 'Level 3', 'Level 4'].includes(level) ? level : existingLoc.level;
+    const cleanParent = (cleanLevel === 'Level 1' || parentLocation === '-') ? '-' : (parentLocation ? parentLocation.trim() : existingLoc.parentLocation);
+    const isAct = active !== undefined ? Boolean(active) : (status !== undefined ? status === 'Active' : existingLoc.active);
+    const cleanLvl1 = locationLevel1 !== undefined ? locationLevel1.trim() : (existingLoc.locationLevel1 || '');
+    const cleanLvl2 = locationLevel2 !== undefined ? locationLevel2.trim() : (existingLoc.locationLevel2 || '');
+    const cleanLvl3 = locationLevel3 !== undefined ? locationLevel3.trim() : (existingLoc.locationLevel3 || '');
+    const cleanLvl4 = locationLevel4 !== undefined ? locationLevel4.trim() : (existingLoc.locationLevel4 || '');
+    const cleanAddress = address !== undefined ? address.trim() : (existingLoc.address || '');
+
+    const dup = inMemoryLocations.find(l => l.id !== targetId && matchesCompany(l, ownerCompanyId) && (
+      (cleanCode && l.code && l.code.toUpperCase() === cleanCode) ||
       (cleanName && l.name && l.name.toLowerCase() === cleanName.toLowerCase())
     ));
     if (dup) {
@@ -1719,11 +1792,12 @@ export async function updateSite(req, res, next) {
       return res.status(409).json({ success: false, message: `Duplicate Error: Location with name "${cleanName}" already exists.` });
     }
 
-    // Strict duplicate check on hierarchy levels (Level 1 to Level 4)
+    // Strict duplicate check on hierarchy levels (Level 1 to Level 4) within owner company
     if (cleanLvl1 || cleanLvl2 || cleanLvl3 || cleanLvl4) {
       const norm = (s) => (s || '').trim().toUpperCase();
-      const dupHierarchyMem = inMemoryLocations.find(l => 
-        (l.id !== id && l.code !== id) &&
+      const dupHierarchyMem = inMemoryLocations.find(l =>
+        l.id !== targetId &&
+        matchesCompany(l, ownerCompanyId) &&
         norm(l.locationLevel1) === norm(cleanLvl1) &&
         norm(l.locationLevel2) === norm(cleanLvl2) &&
         norm(l.locationLevel3) === norm(cleanLvl3) &&
@@ -1741,12 +1815,12 @@ export async function updateSite(req, res, next) {
       if (isDbConnected()) {
         try {
           const dbExistingHierarchy = await prisma.$queryRawUnsafe(
-            `SELECT TOP 1 id, code, name FROM sites WHERE 
-              id != '${id.replace(/'/g, "''")}' AND code != '${id.replace(/'/g, "''")}' AND
-              UPPER(ISNULL(locationLevel1, '')) = '${cleanLvl1.toUpperCase().replace(/'/g, "''")}' AND
-              UPPER(ISNULL(locationLevel2, '')) = '${cleanLvl2.toUpperCase().replace(/'/g, "''")}' AND
-              UPPER(ISNULL(locationLevel3, '')) = '${cleanLvl3.toUpperCase().replace(/'/g, "''")}' AND
-              UPPER(ISNULL(locationLevel4, '')) = '${cleanLvl4.toUpperCase().replace(/'/g, "''")}'`
+            `SELECT TOP 1 id, code, name FROM sites WHERE
+              id != '${escapeSql(targetId)}' ${companyWhere} AND
+              UPPER(ISNULL(locationLevel1, '')) = '${escapeSql(cleanLvl1.toUpperCase())}' AND
+              UPPER(ISNULL(locationLevel2, '')) = '${escapeSql(cleanLvl2.toUpperCase())}' AND
+              UPPER(ISNULL(locationLevel3, '')) = '${escapeSql(cleanLvl3.toUpperCase())}' AND
+              UPPER(ISNULL(locationLevel4, '')) = '${escapeSql(cleanLvl4.toUpperCase())}'`
           );
           if (Array.isArray(dbExistingHierarchy) && dbExistingHierarchy.length > 0) {
             const found = dbExistingHierarchy[0];
@@ -1763,10 +1837,9 @@ export async function updateSite(req, res, next) {
     }
     if (isDbConnected() && (cleanCode || cleanName)) {
       try {
-        const tenantFilter = tenantCompanyId ? `AND (companyId = '${tenantCompanyId}' OR companyId IS NULL)` : '';
         if (cleanCode) {
           const dupCode = await prisma.$queryRawUnsafe(
-            `SELECT id FROM sites WHERE id != '${id.replace(/'/g, "''")}' AND code != '${id.replace(/'/g, "''")}' AND UPPER(code) = '${cleanCode.replace(/'/g, "''")}'`
+            `SELECT id FROM sites WHERE id != '${escapeSql(targetId)}' AND UPPER(code) = '${escapeSql(cleanCode)}' ${companyWhere}`
           );
           if (Array.isArray(dupCode) && dupCode.length > 0) {
             return res.status(409).json({ success: false, message: `Duplicate Error: Location with code "${cleanCode}" already exists.` });
@@ -1774,7 +1847,7 @@ export async function updateSite(req, res, next) {
         }
         if (cleanName) {
           const dupName = await prisma.$queryRawUnsafe(
-            `SELECT id FROM sites WHERE id != '${id.replace(/'/g, "''")}' AND code != '${id.replace(/'/g, "''")}' AND UPPER(name) = '${cleanName.toUpperCase().replace(/'/g, "''")}' ${tenantFilter}`
+            `SELECT id FROM sites WHERE id != '${escapeSql(targetId)}' AND UPPER(name) = '${escapeSql(cleanName.toUpperCase())}' ${companyWhere}`
           );
           if (Array.isArray(dupName) && dupName.length > 0) {
             return res.status(409).json({ success: false, message: `Duplicate Error: Location with name "${cleanName}" already exists.` });
@@ -1785,8 +1858,10 @@ export async function updateSite(req, res, next) {
 
     const computedPath = computeLocationFullPath({ name: cleanName, parentLocation: cleanParent }, inMemoryLocations);
 
-    inMemoryLocations[idx] = {
-      ...inMemoryLocations[idx],
+    const updatedSiteObj = {
+      ...existingLoc,
+      id: targetId,
+      companyId: ownerCompanyId,
       code: cleanCode,
       name: cleanName,
       type: cleanType,
@@ -1797,41 +1872,42 @@ export async function updateSite(req, res, next) {
       locationLevel2: cleanLvl2,
       locationLevel3: cleanLvl3,
       locationLevel4: cleanLvl4,
-      city: city !== undefined ? city : inMemoryLocations[idx].city,
-      country: country !== undefined ? country : inMemoryLocations[idx].country,
+      city: city !== undefined ? city : existingLoc.city,
+      country: country !== undefined ? country : existingLoc.country,
       address: cleanAddress,
-      postalCode: postalCode !== undefined ? postalCode : inMemoryLocations[idx].postalCode,
+      postalCode: postalCode !== undefined ? postalCode : existingLoc.postalCode,
       active: isAct,
       status: isAct ? 'Active' : 'Inactive',
       updatedAt: new Date().toISOString()
     };
+    if (idx !== -1) inMemoryLocations[idx] = updatedSiteObj;
 
-    console.log('✏️ [Backend Location Updated]:', JSON.stringify(inMemoryLocations[idx]));
+    console.log('✏️ [Backend Location Updated]:', JSON.stringify(updatedSiteObj));
 
     await ensureSitesTable();
     if (isDbConnected()) {
       try {
-        const sqlLvl1 = (cleanLvl1 && cleanLvl1.trim()) ? `'${cleanLvl1.trim().replace(/'/g, "''")}'` : 'NULL';
-        const sqlLvl2 = (cleanLvl2 && cleanLvl2.trim()) ? `'${cleanLvl2.trim().replace(/'/g, "''")}'` : 'NULL';
-        const sqlLvl3 = (cleanLvl3 && cleanLvl3.trim()) ? `'${cleanLvl3.trim().replace(/'/g, "''")}'` : 'NULL';
-        const sqlLvl4 = (cleanLvl4 && cleanLvl4.trim()) ? `'${cleanLvl4.trim().replace(/'/g, "''")}'` : 'NULL';
+        const sqlLvl1 = (cleanLvl1 && cleanLvl1.trim()) ? `'${escapeSql(cleanLvl1.trim())}'` : 'NULL';
+        const sqlLvl2 = (cleanLvl2 && cleanLvl2.trim()) ? `'${escapeSql(cleanLvl2.trim())}'` : 'NULL';
+        const sqlLvl3 = (cleanLvl3 && cleanLvl3.trim()) ? `'${escapeSql(cleanLvl3.trim())}'` : 'NULL';
+        const sqlLvl4 = (cleanLvl4 && cleanLvl4.trim()) ? `'${escapeSql(cleanLvl4.trim())}'` : 'NULL';
 
         await prisma.$executeRawUnsafe(`
           UPDATE sites
-          SET code = '${cleanCode.replace(/'/g, "''")}',
-              name = '${cleanName.replace(/'/g, "''")}',
-              type = '${cleanType}',
-              level = '${cleanLevel}',
-              parentLocation = '${cleanParent.replace(/'/g, "''")}',
-              fullPath = '${computedPath.replace(/'/g, "''")}',
+          SET code = '${escapeSql(cleanCode)}',
+              name = '${escapeSql(cleanName)}',
+              type = '${escapeSql(cleanType)}',
+              level = '${escapeSql(cleanLevel)}',
+              parentLocation = '${escapeSql(cleanParent)}',
+              fullPath = '${escapeSql(computedPath)}',
               locationLevel1 = ${sqlLvl1},
               locationLevel2 = ${sqlLvl2},
               locationLevel3 = ${sqlLvl3},
               locationLevel4 = ${sqlLvl4},
-              address = '${cleanAddress.replace(/'/g, "''")}',
+              address = '${escapeSql(cleanAddress)}',
               active = ${isAct ? 1 : 0},
               updatedAt = CURRENT_TIMESTAMP
-          WHERE id = '${id.replace(/'/g, "''")}' OR code = '${id.replace(/'/g, "''")}'
+          WHERE id = '${escapeSql(targetId)}' ${companyWhere}
         `);
       } catch (dbErr) {
         console.error('DB update sites error:', dbErr.message);
@@ -1840,7 +1916,7 @@ export async function updateSite(req, res, next) {
     }
 
     writeLocationsToFile(inMemoryLocations);
-    res.json({ success: true, site: inMemoryLocations[idx] });
+    res.json({ success: true, site: updatedSiteObj });
   } catch (err) { next(err); }
 }
 
@@ -1852,11 +1928,15 @@ export async function deleteSite(req, res, next) {
     const deactivateOnly = action === 'deactivate';
     const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
 
-    let targetLoc = inMemoryLocations.find(l => l.id === id || l.code === id);
+    let targetLoc = inMemoryLocations.find(l => l.id === id || (l.code === id && (!tenantCompanyId || l.companyId === tenantCompanyId || !l.companyId)));
     let dbSite = null;
     if (isDbConnected()) {
       try {
-        const rows = await prisma.$queryRawUnsafe(`SELECT TOP 1 * FROM sites WHERE id = '${id.replace(/'/g, "''")}' OR code = '${id.replace(/'/g, "''")}'`);
+        const rows = await prisma.$queryRawUnsafe(`
+          SELECT TOP 1 * FROM sites
+          WHERE ${sqlLookupIdOrCode(id, tenantCompanyId)}
+          ORDER BY CASE WHEN id = '${escapeSql(id)}' THEN 0 ELSE 1 END
+        `);
         if (rows && rows.length > 0) dbSite = rows[0];
       } catch (_) {}
     }
@@ -1864,6 +1944,9 @@ export async function deleteSite(req, res, next) {
     const targetId = dbSite?.id || targetLoc?.id || id;
     const targetCode = (dbSite?.code || targetLoc?.code || id).trim();
     const targetName = (dbSite?.name || targetLoc?.name || '').trim();
+    const ownerCompanyId = dbSite?.companyId || targetLoc?.companyId || tenantCompanyId || null;
+    const companyWhere = sqlCompanyClause(ownerCompanyId);
+    const prismaCompanyFilter = ownerCompanyId ? { companyId: ownerCompanyId } : {};
 
     if (tenantCompanyId && dbSite) {
       if (dbSite.companyId && dbSite.companyId !== tenantCompanyId) {
@@ -1871,25 +1954,37 @@ export async function deleteSite(req, res, next) {
       }
     }
 
-    // Check if any child location references this location as parent
-    let childCount = inMemoryLocations.filter(l => 
-      (l.parentLocation && (l.parentLocation === targetId || l.parentLocation === targetCode || (targetName && l.parentLocation === targetName)))
+    // Check if any child location references this location as parent (within the same company)
+    let childCount = inMemoryLocations.filter(l =>
+      matchesCompany(l, ownerCompanyId) && l.id !== targetId &&
+      (l.parentLocation && (l.parentLocation === targetId || (targetCode && l.parentLocation === targetCode) || (targetName && l.parentLocation === targetName)))
     ).length;
 
     let dbChildCount = 0;
     if (isDbConnected()) {
       try {
+        const childParts = [`parentLocation = '${escapeSql(targetId)}'`];
+        if (targetCode) {
+          childParts.push(
+            `parentLocation = '${escapeSql(targetCode)}'`,
+            `locationLevel1 = '${escapeSql(targetCode)}'`,
+            `locationLevel2 = '${escapeSql(targetCode)}'`,
+            `locationLevel3 = '${escapeSql(targetCode)}'`,
+            `locationLevel4 = '${escapeSql(targetCode)}'`
+          );
+        }
+        if (targetName) {
+          childParts.push(
+            `(parentLocation IS NOT NULL AND parentLocation = '${escapeSql(targetName)}')`,
+            `locationLevel1 = '${escapeSql(targetName)}'`,
+            `locationLevel2 = '${escapeSql(targetName)}'`,
+            `locationLevel3 = '${escapeSql(targetName)}'`,
+            `locationLevel4 = '${escapeSql(targetName)}'`
+          );
+        }
         const dbChildren = await prisma.$queryRawUnsafe(`
-          SELECT COUNT(*) as cnt FROM sites 
-          WHERE id != '${targetId.replace(/'/g, "''")}' AND (
-            parentLocation = '${targetId.replace(/'/g, "''")}' OR 
-            parentLocation = '${targetCode.replace(/'/g, "''")}' OR 
-            (parentLocation IS NOT NULL AND parentLocation = '${targetName.replace(/'/g, "''")}') OR
-            locationLevel1 = '${targetCode.replace(/'/g, "''")}' OR locationLevel1 = '${targetName.replace(/'/g, "''")}' OR
-            locationLevel2 = '${targetCode.replace(/'/g, "''")}' OR locationLevel2 = '${targetName.replace(/'/g, "''")}' OR
-            locationLevel3 = '${targetCode.replace(/'/g, "''")}' OR locationLevel3 = '${targetName.replace(/'/g, "''")}' OR
-            locationLevel4 = '${targetCode.replace(/'/g, "''")}' OR locationLevel4 = '${targetName.replace(/'/g, "''")}'
-          )
+          SELECT COUNT(*) as cnt FROM sites
+          WHERE id != '${escapeSql(targetId)}' ${companyWhere} AND (${childParts.join(' OR ')})
         `);
         dbChildCount = Number(dbChildren?.[0]?.cnt || 0);
       } catch (_) {}
@@ -1907,18 +2002,18 @@ export async function deleteSite(req, res, next) {
       try {
         // Find buildings
         siteBuildings = await prisma.building.findMany({
-          where: { OR: [{ siteId: targetId }, { siteId: targetCode }] },
+          where: { OR: [{ siteId: targetId }, ...(targetCode ? [{ siteId: targetCode }] : [])] },
           select: { id: true, code: true, name: true }
         }).catch(() => []);
 
         const bldgIds = siteBuildings.map(b => b.id);
 
         const [directAssets, bldgAssetCount, receipts, depts, users] = await Promise.all([
-          prisma.asset.count({ where: { OR: [{ siteId: targetId }, { siteId: targetCode }] } }).catch(() => 0),
-          bldgIds.length > 0 ? prisma.asset.count({ where: { buildingId: { in: bldgIds } } }).catch(() => 0) : 0,
-          prisma.receipt.count({ where: { OR: [{ siteId: targetId }, { siteId: targetCode }] } }).catch(() => 0),
-          prisma.department.count({ where: { OR: [{ location: targetId }, { location: targetCode }, ...(targetName ? [{ location: targetName }] : [])] } }).catch(() => 0),
-          prisma.user.count({ where: { OR: [{ siteId: targetId }, { siteId: targetCode }] } }).catch(() => 0)
+          prisma.asset.count({ where: { ...prismaCompanyFilter, OR: [{ siteId: targetId }, ...(targetCode ? [{ siteId: targetCode }] : [])] } }).catch(() => 0),
+          bldgIds.length > 0 ? prisma.asset.count({ where: { ...prismaCompanyFilter, buildingId: { in: bldgIds } } }).catch(() => 0) : 0,
+          prisma.receipt.count({ where: { ...prismaCompanyFilter, OR: [{ siteId: targetId }, ...(targetCode ? [{ siteId: targetCode }] : [])] } }).catch(() => 0),
+          prisma.department.count({ where: { ...prismaCompanyFilter, OR: [{ location: targetId }, ...(targetCode ? [{ location: targetCode }] : []), ...(targetName ? [{ location: targetName }] : [])] } }).catch(() => 0),
+          prisma.user.count({ where: { ...prismaCompanyFilter, OR: [{ siteId: targetId }, ...(targetCode ? [{ siteId: targetCode }] : [])] } }).catch(() => 0)
         ]);
 
         siteAssets = directAssets;
@@ -1930,8 +2025,9 @@ export async function deleteSite(req, res, next) {
         // Double check raw SQL for assets
         try {
           const rawDirectAssets = await prisma.$queryRawUnsafe(`
-            SELECT COUNT(*) as cnt FROM assets 
-            WHERE siteId = '${targetId.replace(/'/g, "''")}' OR siteId = '${targetCode.replace(/'/g, "''")}'
+            SELECT COUNT(*) as cnt FROM assets
+            WHERE (siteId = '${escapeSql(targetId)}' ${targetCode ? `OR siteId = '${escapeSql(targetCode)}'` : ''})
+            ${companyWhere}
           `);
           const rawDirectCount = Number(rawDirectAssets?.[0]?.cnt || 0);
           if (rawDirectCount > siteAssets) siteAssets = rawDirectCount;
@@ -1940,8 +2036,9 @@ export async function deleteSite(req, res, next) {
         if (bldgIds.length > 0) {
           try {
             const rawBldgAssets = await prisma.$queryRawUnsafe(`
-              SELECT COUNT(*) as cnt FROM assets 
-              WHERE buildingId IN (${bldgIds.map(b => `'${b.replace(/'/g, "''")}'`).join(',')})
+              SELECT COUNT(*) as cnt FROM assets
+              WHERE buildingId IN (${bldgIds.map(b => `'${escapeSql(b)}'`).join(',')})
+              ${companyWhere}
             `);
             const rawBldgCount = Number(rawBldgAssets?.[0]?.cnt || 0);
             if (rawBldgCount > buildingAssets) buildingAssets = rawBldgCount;
@@ -1989,7 +2086,7 @@ export async function deleteSite(req, res, next) {
       writeLocationsToFile(inMemoryLocations);
       if (isDbConnected()) {
         try {
-          await prisma.$executeRawUnsafe(`UPDATE sites SET active = 0 WHERE id = '${targetId.replace(/'/g, "''")}' OR code = '${(targetCode || '').replace(/'/g, "''")}'`);
+          await prisma.$executeRawUnsafe(`UPDATE sites SET active = 0 WHERE id = '${escapeSql(targetId)}' ${companyWhere}`);
         } catch (_) {}
       }
       return res.json({ success: true, deactivated: true, message: `Location deactivated successfully (${totalBlocking} linked records preserved).` });
@@ -2011,21 +2108,21 @@ export async function deleteSite(req, res, next) {
         }
 
         if (force) {
-          await prisma.user.updateMany({ where: { siteId: targetId }, data: { siteId: null } }).catch(() => {});
-          await prisma.receipt.deleteMany({ where: { siteId: targetId } }).catch(() => {});
-          await prisma.asset.deleteMany({ where: { siteId: targetId } }).catch(() => {});
+          await prisma.user.updateMany({ where: { ...prismaCompanyFilter, siteId: targetId }, data: { siteId: null } }).catch(() => {});
+          await prisma.receipt.deleteMany({ where: { ...prismaCompanyFilter, siteId: targetId } }).catch(() => {});
+          await prisma.asset.deleteMany({ where: { ...prismaCompanyFilter, siteId: targetId } }).catch(() => {});
         }
 
         await ensureSitesTable();
-        await prisma.$executeRawUnsafe(`DELETE FROM sites WHERE id = '${targetId.replace(/'/g, "''")}' OR code = '${(targetCode || '').replace(/'/g, "''")}'`);
+        await prisma.$executeRawUnsafe(`DELETE FROM sites WHERE id = '${escapeSql(targetId)}' ${companyWhere}`);
       } catch (dbErr) {
         console.warn('DB delete sites error:', dbErr.message);
       }
     }
 
-    inMemoryLocations = inMemoryLocations.filter(l => l.id !== id && l.code !== id && (!targetCode || l.code !== targetCode));
+    inMemoryLocations = inMemoryLocations.filter(l => !(l.id === targetId && matchesCompany(l, ownerCompanyId)));
     inMemoryLocations.forEach(l => {
-      if (l.parentLocation === id || l.parentLocation === targetCode) {
+      if (matchesCompany(l, ownerCompanyId) && (l.parentLocation === targetId || (targetCode && l.parentLocation === targetCode))) {
         l.parentLocation = '-';
       }
     });
@@ -2307,16 +2404,23 @@ export async function updateCategory(req, res, next) {
     const { id } = req.params;
     const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
 
-    if (tenantCompanyId && isDbConnected()) {
+    let existingCat = null;
+    if (isDbConnected()) {
       try {
-        const rows = await prisma.$queryRawUnsafe(`SELECT * FROM categories WHERE id = '${id.replace(/'/g, "''")}'`);
+        const rows = await prisma.$queryRawUnsafe(`
+          SELECT * FROM categories
+          WHERE ${sqlLookupIdOrCode(id, tenantCompanyId)}
+          ORDER BY CASE WHEN id = '${escapeSql(id)}' THEN 0 ELSE 1 END
+        `);
         if (Array.isArray(rows) && rows.length > 0) {
-          const cat = rows[0];
-          if (cat.companyId && cat.companyId !== tenantCompanyId) {
-            return res.status(403).json({ success: false, message: 'Access denied: record belongs to another company.' });
-          }
-          if (!cat.companyId && req.user?.role?.code !== 'SUPER_ADMIN') {
-            return res.status(403).json({ success: false, message: 'Cannot modify system default categories.' });
+          existingCat = rows[0];
+          if (tenantCompanyId) {
+            if (existingCat.companyId && existingCat.companyId !== tenantCompanyId) {
+              return res.status(403).json({ success: false, message: 'Access denied: record belongs to another company.' });
+            }
+            if (!existingCat.companyId && req.user?.role?.code !== 'SUPER_ADMIN') {
+              return res.status(403).json({ success: false, message: 'Cannot modify system default categories.' });
+            }
           }
         }
       } catch (e) {
@@ -2324,13 +2428,18 @@ export async function updateCategory(req, res, next) {
       }
     }
 
+    const targetId = existingCat?.id || id;
+    const ownerCompanyId = existingCat?.companyId || tenantCompanyId || null;
+    const companyWhere = sqlCompanyClause(ownerCompanyId);
+    const sgCompanyWhere = ownerCompanyId ? `AND sg.companyId = '${escapeSql(ownerCompanyId)}'` : '';
+
     const { 
       code, name, description, active, status, 
       depreciationMethod, annualDepreciationRatePercent,
       assetSubGroupId, className, subGroupName
     } = req.body;
-    const cleanCode = code ? code.trim().toUpperCase() : undefined;
-    const cleanName = name ? name.trim() : undefined;
+    const cleanCode = code ? code.trim().toUpperCase() : existingCat?.code;
+    const cleanName = name ? name.trim() : existingCat?.name;
     const classFromDesc = (description || '').match(/\[class:([^\]]+)\]/)?.[1];
     const targetSubGroupName = (className || subGroupName || classFromDesc || '').trim();
 
@@ -2343,8 +2452,9 @@ export async function updateCategory(req, res, next) {
             SELECT TOP 1 sg.id, sg.name, sg.active, sg.assetGroupId, ag.name as parentGroupName, ag.active as parentGroupActive
             FROM asset_sub_groups sg
             LEFT JOIN asset_groups ag ON sg.assetGroupId = ag.id
-            WHERE UPPER(sg.name) = '${targetSubGroupName.toUpperCase().replace(/'/g, "''")}'
-               OR UPPER(sg.code) = '${targetSubGroupName.toUpperCase().replace(/'/g, "''")}'
+            WHERE (UPPER(sg.name) = '${escapeSql(targetSubGroupName.toUpperCase())}'
+               OR UPPER(sg.code) = '${escapeSql(targetSubGroupName.toUpperCase())}')
+              ${sgCompanyWhere}
           `);
           if (Array.isArray(matchedSg) && matchedSg.length > 0) {
             resolvedSubGroupId = matchedSg[0].id;
@@ -2470,26 +2580,27 @@ export async function updateCategory(req, res, next) {
       await prisma.$executeRawUnsafe(`
         UPDATE categories 
         SET ${setClauses.join(', ')}
-        WHERE id = '${id.replace(/'/g, "''")}'
+        WHERE id = '${escapeSql(targetId)}' ${companyWhere}
       `);
 
-      // Cascade deactivation to sub_categories
+      // Cascade deactivation to sub_categories within the same company
       if (isAct === 0) {
         const catName = cleanName;
         const catCode = cleanCode;
         await prisma.$executeRawUnsafe(`
           UPDATE sub_categories
           SET active = 0, updatedAt = CURRENT_TIMESTAMP
-          WHERE categoryId = '${id.replace(/'/g, "''")}'
-             ${catCode ? `OR categoryId = '${catCode.replace(/'/g, "''")}'` : ''}
-             ${catName ? `OR categoryName = '${catName.replace(/'/g, "''")}'` : ''}
+          WHERE (categoryId = '${escapeSql(targetId)}'
+             ${catCode ? `OR categoryId = '${escapeSql(catCode)}'` : ''}
+             ${catName ? `OR categoryName = '${escapeSql(catName)}'` : ''})
+          ${companyWhere}
         `).catch(e => console.warn('Cascade deactivation to sub_categories error:', e.message));
 
         try {
           const fileSubCats = readSubCategoriesFromFile();
           let scChanged = false;
           fileSubCats.forEach(sc => {
-            if (sc.categoryId === id || (catCode && sc.categoryId === catCode) || (catName && (sc.categoryName === catName || sc.category === catName))) {
+            if (matchesCompany(sc, ownerCompanyId) && (sc.categoryId === targetId || (catCode && sc.categoryId === catCode) || (catName && (sc.categoryName === catName || sc.category === catName)))) {
               sc.active = false;
               sc.status = 'Inactive';
               scChanged = true;
@@ -2557,10 +2668,12 @@ export async function deleteCategory(req, res, next) {
       }
     }
 
+    const ownerCompanyId = category?.companyId || tenantCompanyId || null;
+    const companyWhere = sqlCompanyClause(ownerCompanyId);
     const catName = (req.query.name || req.body?.name || category?.name || '').trim();
     const catCode = (req.query.code || req.body?.code || category?.code || '').trim();
 
-    // Check dependencies
+    // Check dependencies strictly within the owner company
     let assetCount = 0;
     let modelCount = 0;
     let classCount = 0;
@@ -2569,23 +2682,29 @@ export async function deleteCategory(req, res, next) {
       try {
         const aRows = await prisma.$queryRawUnsafe(`
           SELECT COUNT(*) as cnt FROM assets
-          WHERE categoryId = '${id.replace(/'/g, "''")}'
-             ${catCode ? `OR categoryId = '${catCode.replace(/'/g, "''")}'` : ''}
+          WHERE (categoryId = '${escapeSql(id)}'
+             ${catCode ? `OR categoryId = '${escapeSql(catCode)}'` : ''})
+          ${companyWhere}
         `);
         assetCount = Number(aRows?.[0]?.cnt || 0);
 
         const mRows = await prisma.$queryRawUnsafe(`
           SELECT COUNT(*) as cnt FROM asset_models
-          WHERE categoryId = '${id.replace(/'/g, "''")}'
-             ${catCode ? `OR categoryId = '${catCode.replace(/'/g, "''")}'` : ''}
+          WHERE (categoryId = '${escapeSql(id)}'
+             ${catCode ? `OR categoryId = '${escapeSql(catCode)}'` : ''})
+          ${companyWhere}
         `).catch(() => []);
         modelCount = Number(mRows?.[0]?.cnt || 0);
 
+        const scParts = [`categoryId = '${escapeSql(id)}'`];
+        if (catCode) scParts.push(`categoryId = '${escapeSql(catCode)}'`);
+        if (catName) {
+          scParts.push(`(categoryName IS NOT NULL AND (categoryName = '${escapeSql(catName)}' OR UPPER(categoryName) = '${escapeSql(catName.toUpperCase())}'))`);
+        }
         const scRows = await prisma.$queryRawUnsafe(`
           SELECT COUNT(*) as cnt FROM sub_categories
-          WHERE categoryId = '${id.replace(/'/g, "''")}'
-             OR categoryId = '${catCode.replace(/'/g, "''")}'
-             OR (categoryName IS NOT NULL AND (categoryName = '${catName.replace(/'/g, "''")}' OR UPPER(categoryName) = '${catName.toUpperCase().replace(/'/g, "''")}'))
+          WHERE (${scParts.join(' OR ')})
+          ${companyWhere}
         `).catch(() => []);
         classCount = Number(scRows?.[0]?.cnt || 0);
       } catch (dbErr) {
@@ -2597,8 +2716,10 @@ export async function deleteCategory(req, res, next) {
     try {
       const fileSubCats = readSubCategoriesFromFile();
       const matchedFileSubCats = fileSubCats.filter(sc =>
-        (sc.categoryId && (sc.categoryId === id || sc.categoryId === catCode)) ||
-        (catName && sc.categoryName && sc.categoryName.trim().toLowerCase() === catName.toLowerCase())
+        matchesCompany(sc, ownerCompanyId) && (
+          (sc.categoryId && (sc.categoryId === id || (catCode && sc.categoryId === catCode))) ||
+          (catName && sc.categoryName && sc.categoryName.trim().toLowerCase() === catName.toLowerCase())
+        )
       );
       if (matchedFileSubCats.length > classCount) {
         classCount = matchedFileSubCats.length;
@@ -2621,14 +2742,15 @@ export async function deleteCategory(req, res, next) {
     if (deactivateOnly) {
       if (isDbConnected()) {
         await prisma.$executeRawUnsafe(`
-          UPDATE categories SET active = 0, updatedAt = CURRENT_TIMESTAMP WHERE id = '${id.replace(/'/g, "''")}'
+          UPDATE categories SET active = 0, updatedAt = CURRENT_TIMESTAMP WHERE id = '${escapeSql(id)}' ${companyWhere}
         `);
         await prisma.$executeRawUnsafe(`
           UPDATE sub_categories
           SET active = 0, updatedAt = CURRENT_TIMESTAMP
-          WHERE categoryId = '${id.replace(/'/g, "''")}'
-             ${catCode ? `OR categoryId = '${catCode.replace(/'/g, "''")}'` : ''}
-             ${catName ? `OR categoryName = '${catName.replace(/'/g, "''")}'` : ''}
+          WHERE (categoryId = '${escapeSql(id)}'
+             ${catCode ? `OR categoryId = '${escapeSql(catCode)}'` : ''}
+             ${catName ? `OR categoryName = '${escapeSql(catName)}'` : ''})
+          ${companyWhere}
         `).catch(() => null);
       }
 
@@ -2636,7 +2758,7 @@ export async function deleteCategory(req, res, next) {
         const fileSubCats = readSubCategoriesFromFile();
         let scChanged = false;
         fileSubCats.forEach(sc => {
-          if (sc.categoryId === id || (catCode && sc.categoryId === catCode) || (catName && (sc.categoryName === catName || sc.category === catName))) {
+          if (matchesCompany(sc, ownerCompanyId) && (sc.categoryId === id || (catCode && sc.categoryId === catCode) || (catName && (sc.categoryName === catName || sc.category === catName)))) {
             sc.active = false;
             sc.status = 'Inactive';
             scChanged = true;
@@ -2726,16 +2848,20 @@ export async function bulkDeleteCategories(req, res, next) {
     const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
     for (const id of ids) {
       try {
-        if (tenantCompanyId && isDbConnected()) {
-          const rows = await prisma.$queryRawUnsafe(`SELECT companyId FROM categories WHERE id = '${id.replace(/'/g, "''")}'`).catch(() => []);
+        let ownerCompanyId = tenantCompanyId || null;
+        if (isDbConnected()) {
+          const rows = await prisma.$queryRawUnsafe(`SELECT companyId FROM categories WHERE id = '${escapeSql(id)}'`).catch(() => []);
           const cat = rows?.[0];
-          if (cat?.companyId && cat.companyId !== tenantCompanyId) continue;
-          if (!cat?.companyId && req.user?.role?.code !== 'SUPER_ADMIN') continue;
+          if (tenantCompanyId) {
+            if (cat?.companyId && cat.companyId !== tenantCompanyId) continue;
+            if (!cat?.companyId && req.user?.role?.code !== 'SUPER_ADMIN') continue;
+          }
+          ownerCompanyId = cat?.companyId || ownerCompanyId;
         }
 
         let assetCount = 0;
         if (isDbConnected()) {
-          const aRows = await prisma.$queryRawUnsafe(`SELECT COUNT(*) as cnt FROM assets WHERE categoryId = '${id.replace(/'/g, "''")}'`).catch(() => []);
+          const aRows = await prisma.$queryRawUnsafe(`SELECT COUNT(*) as cnt FROM assets WHERE categoryId = '${escapeSql(id)}' ${sqlCompanyClause(ownerCompanyId)}`).catch(() => []);
           assetCount = Number(aRows?.[0]?.cnt || 0);
         }
 
@@ -2990,9 +3116,10 @@ export async function createAssetSubGroup(req, res, next) {
       try {
         if (!resolvedGroupId && resolvedGroupName) {
           const matchedGroup = await prisma.$queryRawUnsafe(`
-            SELECT TOP 1 id, name FROM asset_groups 
-            WHERE UPPER(name) = '${resolvedGroupName.toUpperCase().replace(/'/g, "''")}' 
-               OR UPPER(code) = '${resolvedGroupName.toUpperCase().replace(/'/g, "''")}'
+            SELECT TOP 1 id, name FROM asset_groups
+            WHERE (UPPER(name) = '${escapeSql(resolvedGroupName.toUpperCase())}'
+               OR UPPER(code) = '${escapeSql(resolvedGroupName.toUpperCase())}')
+              ${sqlCompanyClause(tenantCompanyId)}
           `);
           if (Array.isArray(matchedGroup) && matchedGroup.length > 0) {
             resolvedGroupId = matchedGroup[0].id;
@@ -3000,8 +3127,8 @@ export async function createAssetSubGroup(req, res, next) {
           }
         } else if (resolvedGroupId && !resolvedGroupName) {
           const matchedGroup = await prisma.$queryRawUnsafe(`
-            SELECT TOP 1 id, name FROM asset_groups 
-            WHERE id = '${String(resolvedGroupId).replace(/'/g, "''")}'
+            SELECT TOP 1 id, name FROM asset_groups
+            WHERE id = '${escapeSql(resolvedGroupId)}' ${sqlCompanyClause(tenantCompanyId)}
           `);
           if (Array.isArray(matchedGroup) && matchedGroup.length > 0) {
             resolvedGroupName = matchedGroup[0].name;
@@ -3010,7 +3137,7 @@ export async function createAssetSubGroup(req, res, next) {
 
         if (resolvedGroupId) {
           const checkGrp = await prisma.$queryRawUnsafe(`
-            SELECT TOP 1 id, name, active FROM asset_groups WHERE id = '${String(resolvedGroupId).replace(/'/g, "''")}'
+            SELECT TOP 1 id, name, active FROM asset_groups WHERE id = '${escapeSql(resolvedGroupId)}' ${sqlCompanyClause(tenantCompanyId)}
           `);
           if (Array.isArray(checkGrp) && checkGrp.length > 0) {
             if (checkGrp[0].active === false || checkGrp[0].active === 0) {
@@ -3029,6 +3156,7 @@ export async function createAssetSubGroup(req, res, next) {
 
     const newSubGroup = {
       id: `asg-${Date.now()}`,
+      companyId: tenantCompanyId || null,
       code: cleanCode,
       name: cleanName,
       assetGroupId: resolvedGroupId,
@@ -3106,15 +3234,23 @@ export async function updateAssetSubGroup(req, res, next) {
     const { id } = req.params;
     const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
 
-    if (tenantCompanyId && isDbConnected()) {
+    let dbExistingSg = null;
+    if (isDbConnected()) {
       try {
-        const rows = await prisma.$queryRawUnsafe(`SELECT companyId FROM asset_sub_groups WHERE id = '${id.replace(/'/g, "''")}' OR code = '${id.replace(/'/g, "''")}'`).catch(() => []);
+        const rows = await prisma.$queryRawUnsafe(`
+          SELECT * FROM asset_sub_groups
+          WHERE ${sqlLookupIdOrCode(id, tenantCompanyId)}
+          ORDER BY CASE WHEN id = '${escapeSql(id)}' THEN 0 ELSE 1 END
+        `).catch(() => []);
         if (rows && rows.length > 0) {
-          if (rows[0].companyId && rows[0].companyId !== tenantCompanyId) {
-            return res.status(403).json({ success: false, message: 'Access denied: record belongs to another company.' });
-          }
-          if (!rows[0].companyId && req.user?.role?.code !== 'SUPER_ADMIN') {
-            return res.status(403).json({ success: false, message: 'Cannot modify system default sub groups.' });
+          dbExistingSg = rows[0];
+          if (tenantCompanyId) {
+            if (dbExistingSg.companyId && dbExistingSg.companyId !== tenantCompanyId) {
+              return res.status(403).json({ success: false, message: 'Access denied: record belongs to another company.' });
+            }
+            if (!dbExistingSg.companyId && req.user?.role?.code !== 'SUPER_ADMIN') {
+              return res.status(403).json({ success: false, message: 'Cannot modify system default sub groups.' });
+            }
           }
         }
       } catch (_) {}
@@ -3128,17 +3264,20 @@ export async function updateAssetSubGroup(req, res, next) {
     const isAct = active !== undefined ? Boolean(active) : (status ? status === 'Active' : undefined);
 
     const current = readAssetSubGroupsFromFile();
-    const idx = current.findIndex(s => s.id === id || s.code === id);
+    const idx = current.findIndex(s =>
+      s.id === id || (s.code === id && (!tenantCompanyId || s.companyId === tenantCompanyId || !s.companyId))
+    );
     if (idx !== -1 && tenantCompanyId && current[idx].companyId && current[idx].companyId !== tenantCompanyId) {
       return res.status(403).json({ success: false, message: 'Access denied: record belongs to another company.' });
     }
 
-    const tenantFilter = tenantCompanyId ? `AND (companyId = '${tenantCompanyId}' OR companyId IS NULL)` : '';
-    const strictCodeFilter = tenantCompanyId ? `AND companyId = '${String(tenantCompanyId).replace(/'/g, "''")}'` : '';
-    if (cleanCode && current.some(s => s.id !== id && s.code !== id && (!tenantCompanyId || s.companyId === tenantCompanyId) && (s.code || '').toUpperCase() === cleanCode)) {
+    const targetId = dbExistingSg?.id || (idx >= 0 ? current[idx].id : id);
+    const ownerCompanyId = dbExistingSg?.companyId || (idx >= 0 ? current[idx].companyId : null) || tenantCompanyId || null;
+    const companyWhere = sqlCompanyClause(ownerCompanyId);
+    if (cleanCode && current.some(s => s.id !== targetId && matchesCompany(s, ownerCompanyId) && (s.code || '').toUpperCase() === cleanCode)) {
       return res.status(409).json({ success: false, message: `Another Asset Sub Group with code "${cleanCode}" already exists.` });
     }
-    if (cleanName && current.some(s => s.id !== id && s.code !== id && (!tenantCompanyId || s.companyId === tenantCompanyId) && (s.name || '').toLowerCase() === cleanName.toLowerCase())) {
+    if (cleanName && current.some(s => s.id !== targetId && matchesCompany(s, ownerCompanyId) && (s.name || '').toLowerCase() === cleanName.toLowerCase())) {
       return res.status(409).json({ success: false, message: `Another Asset Sub Group with name "${cleanName}" already exists.` });
     }
 
@@ -3146,7 +3285,7 @@ export async function updateAssetSubGroup(req, res, next) {
       try {
         if (cleanCode) {
           const dupCode = await prisma.$queryRawUnsafe(
-            `SELECT id FROM asset_sub_groups WHERE id != '${id.replace(/'/g, "''")}' AND code != '${id.replace(/'/g, "''")}' AND UPPER(code) = '${cleanCode.replace(/'/g, "''")}' ${strictCodeFilter}`
+            `SELECT id FROM asset_sub_groups WHERE id != '${escapeSql(targetId)}' AND UPPER(code) = '${escapeSql(cleanCode)}' ${companyWhere}`
           );
           if (Array.isArray(dupCode) && dupCode.length > 0) {
             return res.status(409).json({ success: false, message: `Another Asset Sub Group with code "${cleanCode}" already exists.` });
@@ -3154,7 +3293,7 @@ export async function updateAssetSubGroup(req, res, next) {
         }
         if (cleanName) {
           const dupName = await prisma.$queryRawUnsafe(
-            `SELECT id FROM asset_sub_groups WHERE id != '${id.replace(/'/g, "''")}' AND code != '${id.replace(/'/g, "''")}' AND UPPER(name) = '${cleanName.toUpperCase().replace(/'/g, "''")}' ${tenantFilter}`
+            `SELECT id FROM asset_sub_groups WHERE id != '${escapeSql(targetId)}' AND UPPER(name) = '${escapeSql(cleanName.toUpperCase())}' ${companyWhere}`
           );
           if (Array.isArray(dupName) && dupName.length > 0) {
             return res.status(409).json({ success: false, message: `Another Asset Sub Group with name "${cleanName}" already exists.` });
@@ -3172,18 +3311,9 @@ export async function updateAssetSubGroup(req, res, next) {
       if (idx >= 0) {
         resolvedGroupId = current[idx].assetGroupId;
         resolvedGroupName = current[idx].assetGroupName || current[idx].groupName;
-      }
-      if (!resolvedGroupId && !resolvedGroupName && isDbConnected()) {
-        try {
-          const existingRows = await prisma.$queryRawUnsafe(`
-            SELECT TOP 1 assetGroupId, assetGroupName FROM asset_sub_groups
-            WHERE id = '${id.replace(/'/g, "''")}' OR code = '${id.replace(/'/g, "''")}'
-          `);
-          if (Array.isArray(existingRows) && existingRows.length > 0) {
-            resolvedGroupId = existingRows[0].assetGroupId;
-            resolvedGroupName = existingRows[0].assetGroupName;
-          }
-        } catch (_) {}
+      } else if (dbExistingSg) {
+        resolvedGroupId = dbExistingSg.assetGroupId;
+        resolvedGroupName = dbExistingSg.assetGroupName;
       }
     }
 
@@ -3191,9 +3321,10 @@ export async function updateAssetSubGroup(req, res, next) {
       try {
         if (!resolvedGroupId && resolvedGroupName) {
           const matchedGroup = await prisma.$queryRawUnsafe(`
-            SELECT TOP 1 id, name FROM asset_groups 
-            WHERE UPPER(name) = '${resolvedGroupName.toUpperCase().replace(/'/g, "''")}' 
-               OR UPPER(code) = '${resolvedGroupName.toUpperCase().replace(/'/g, "''")}'
+            SELECT TOP 1 id, name FROM asset_groups
+            WHERE (UPPER(name) = '${escapeSql(resolvedGroupName.toUpperCase())}'
+               OR UPPER(code) = '${escapeSql(resolvedGroupName.toUpperCase())}')
+              ${companyWhere}
           `);
           if (Array.isArray(matchedGroup) && matchedGroup.length > 0) {
             resolvedGroupId = matchedGroup[0].id;
@@ -3201,8 +3332,8 @@ export async function updateAssetSubGroup(req, res, next) {
           }
         } else if (resolvedGroupId && !resolvedGroupName) {
           const matchedGroup = await prisma.$queryRawUnsafe(`
-            SELECT TOP 1 id, name FROM asset_groups 
-            WHERE id = '${String(resolvedGroupId).replace(/'/g, "''")}'
+            SELECT TOP 1 id, name FROM asset_groups
+            WHERE id = '${escapeSql(resolvedGroupId)}' ${companyWhere}
           `);
           if (Array.isArray(matchedGroup) && matchedGroup.length > 0) {
             resolvedGroupName = matchedGroup[0].name;
@@ -3211,7 +3342,7 @@ export async function updateAssetSubGroup(req, res, next) {
 
         if (resolvedGroupId !== undefined && resolvedGroupId) {
           const checkGrp = await prisma.$queryRawUnsafe(`
-            SELECT TOP 1 id, name, active FROM asset_groups WHERE id = '${String(resolvedGroupId).replace(/'/g, "''")}'
+            SELECT TOP 1 id, name, active FROM asset_groups WHERE id = '${escapeSql(resolvedGroupId)}' ${companyWhere}
           `);
           if (Array.isArray(checkGrp) && checkGrp.length > 0) {
             if (checkGrp[0].active === false || checkGrp[0].active === 0) {
@@ -3237,7 +3368,7 @@ export async function updateAssetSubGroup(req, res, next) {
     }
 
     if (isAct === true && (resolvedGroupId || resolvedGroupName)) {
-      const memGrp = memoryAssetGroups.find(g => (resolvedGroupId && g.id === resolvedGroupId) || (resolvedGroupName && (g.name || '').toLowerCase() === resolvedGroupName.toLowerCase()));
+      const memGrp = memoryAssetGroups.find(g => matchesCompany(g, ownerCompanyId) && ((resolvedGroupId && g.id === resolvedGroupId) || (resolvedGroupName && (g.name || '').toLowerCase() === resolvedGroupName.toLowerCase())));
       if (memGrp && (memGrp.active === false || memGrp.status === 'Inactive')) {
         return res.status(400).json({
           success: false,
@@ -3249,40 +3380,42 @@ export async function updateAssetSubGroup(req, res, next) {
     if (isDbConnected()) {
       try {
         const sets = [];
-        if (cleanCode) sets.push(`code = '${cleanCode.replace(/'/g, "''")}'`);
-        if (cleanName) sets.push(`name = '${cleanName.replace(/'/g, "''")}'`);
-        if (resolvedGroupId !== undefined) sets.push(`assetGroupId = ${resolvedGroupId ? `'${String(resolvedGroupId).replace(/'/g, "''")}'` : 'NULL'}`);
-        if (resolvedGroupName !== undefined) sets.push(`assetGroupName = '${resolvedGroupName.replace(/'/g, "''")}'`);
-        if (assetType !== undefined) sets.push(`assetType = '${assetType.replace(/'/g, "''")}'`);
-        if (description !== undefined) sets.push(`description = '${description.replace(/'/g, "''")}'`);
+        if (cleanCode) sets.push(`code = '${escapeSql(cleanCode)}'`);
+        if (cleanName) sets.push(`name = '${escapeSql(cleanName)}'`);
+        if (resolvedGroupId !== undefined) sets.push(`assetGroupId = ${resolvedGroupId ? `'${escapeSql(resolvedGroupId)}'` : 'NULL'}`);
+        if (resolvedGroupName !== undefined) sets.push(`assetGroupName = '${escapeSql(resolvedGroupName)}'`);
+        if (assetType !== undefined) sets.push(`assetType = '${escapeSql(assetType)}'`);
+        if (description !== undefined) sets.push(`description = '${escapeSql(description)}'`);
         if (isAct !== undefined) sets.push(`active = ${isAct ? 1 : 0}`);
         sets.push(`updatedAt = CURRENT_TIMESTAMP`);
 
         await prisma.$executeRawUnsafe(`
           UPDATE asset_sub_groups
           SET ${sets.join(', ')}
-          WHERE id = '${id.replace(/'/g, "''")}' OR code = '${id.replace(/'/g, "''")}'
+          WHERE id = '${escapeSql(targetId)}' ${companyWhere}
         `);
 
-        // Cascade deactivation to categories and sub_categories
+        // Cascade deactivation to categories and sub_categories within the same company
         if (isAct === false) {
-          const subName = cleanName || (idx >= 0 ? current[idx].name : '');
-          const subCode = cleanCode || (idx >= 0 ? current[idx].code : '');
+          const subName = cleanName || (idx >= 0 ? current[idx].name : dbExistingSg?.name) || '';
+          const subCode = cleanCode || (idx >= 0 ? current[idx].code : dbExistingSg?.code) || '';
           await prisma.$executeRawUnsafe(`
             UPDATE categories
             SET active = 0
-            WHERE assetSubGroupId = '${id.replace(/'/g, "''")}'
-               ${subCode ? `OR assetSubGroupId = '${subCode.replace(/'/g, "''")}'` : ''}
-               ${subName ? `OR description LIKE '%[[]class:${subName.replace(/'/g, "''")}]%'` : ''}
-               ${subCode ? `OR description LIKE '%[[]class:${subCode.replace(/'/g, "''")}]%'` : ''}
+            WHERE (assetSubGroupId = '${escapeSql(targetId)}'
+               ${subCode ? `OR assetSubGroupId = '${escapeSql(subCode)}'` : ''}
+               ${subName ? `OR description LIKE '%[[]class:${escapeSql(subName)}]%'` : ''}
+               ${subCode ? `OR description LIKE '%[[]class:${escapeSql(subCode)}]%'` : ''})
+            ${companyWhere}
           `).catch(e => console.warn('Cascade deactivation to categories error:', e.message));
 
           await prisma.$executeRawUnsafe(`
             UPDATE sub_categories
             SET active = 0, updatedAt = CURRENT_TIMESTAMP
-            WHERE assetSubGroupId = '${id.replace(/'/g, "''")}'
-               ${subCode ? `OR assetSubGroupId = '${subCode.replace(/'/g, "''")}'` : ''}
-               ${subName ? `OR assetSubGroupName = '${subName.replace(/'/g, "''")}' OR className = '${subName.replace(/'/g, "''")}'` : ''}
+            WHERE (assetSubGroupId = '${escapeSql(targetId)}'
+               ${subCode ? `OR assetSubGroupId = '${escapeSql(subCode)}'` : ''}
+               ${subName ? `OR assetSubGroupName = '${escapeSql(subName)}' OR className = '${escapeSql(subName)}'` : ''})
+            ${companyWhere}
           `).catch(e => console.warn('Cascade deactivation to sub_categories error:', e.message));
         }
       } catch (dbErr) {
@@ -3292,12 +3425,12 @@ export async function updateAssetSubGroup(req, res, next) {
 
     if (isAct === false) {
       try {
-        const subName = cleanName || (idx >= 0 ? current[idx].name : '');
-        const subCode = cleanCode || (idx >= 0 ? current[idx].code : '');
+        const subName = cleanName || (idx >= 0 ? current[idx].name : dbExistingSg?.name) || '';
+        const subCode = cleanCode || (idx >= 0 ? current[idx].code : dbExistingSg?.code) || '';
         const fileSubCats = readSubCategoriesFromFile();
         let scChanged = false;
         fileSubCats.forEach(sc => {
-          if (sc.assetSubGroupId === id || (subCode && sc.assetSubGroupId === subCode) || (subName && (sc.assetSubGroupName === subName || sc.className === subName))) {
+          if (matchesCompany(sc, ownerCompanyId) && (sc.assetSubGroupId === targetId || (subCode && sc.assetSubGroupId === subCode) || (subName && (sc.assetSubGroupName === subName || sc.className === subName)))) {
             sc.active = false;
             sc.status = 'Inactive';
             scChanged = true;
@@ -3329,14 +3462,22 @@ export async function deleteAssetSubGroup(req, res, next) {
     await ensureAssetSubGroupsTable();
     const { id } = req.params;
     const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
-    if (tenantCompanyId && isDbConnected()) {
-      const rows = await prisma.$queryRawUnsafe(`SELECT companyId FROM asset_sub_groups WHERE id = '${id.replace(/'/g, "''")}' OR code = '${id.replace(/'/g, "''")}'`).catch(() => []);
+    let dbSubGroup = null;
+    if (isDbConnected()) {
+      const rows = await prisma.$queryRawUnsafe(`
+        SELECT * FROM asset_sub_groups
+        WHERE ${sqlLookupIdOrCode(id, tenantCompanyId)}
+        ORDER BY CASE WHEN id = '${escapeSql(id)}' THEN 0 ELSE 1 END
+      `).catch(() => []);
       if (rows && rows.length > 0) {
-        if (rows[0].companyId && rows[0].companyId !== tenantCompanyId) {
-          return res.status(403).json({ success: false, message: 'Access denied: record belongs to another company.' });
-        }
-        if (!rows[0].companyId && req.user?.role?.code !== 'SUPER_ADMIN') {
-          return res.status(403).json({ success: false, message: 'Cannot delete system default sub groups.' });
+        dbSubGroup = rows[0];
+        if (tenantCompanyId) {
+          if (dbSubGroup.companyId && dbSubGroup.companyId !== tenantCompanyId) {
+            return res.status(403).json({ success: false, message: 'Access denied: record belongs to another company.' });
+          }
+          if (!dbSubGroup.companyId && req.user?.role?.code !== 'SUPER_ADMIN') {
+            return res.status(403).json({ success: false, message: 'Cannot delete system default sub groups.' });
+          }
         }
       }
     }
@@ -3345,28 +3486,33 @@ export async function deleteAssetSubGroup(req, res, next) {
     const deactivateOnly = action === 'deactivate';
 
     const allSubGroups = readAssetSubGroupsFromFile();
-    let subGroup = allSubGroups.find(s => s.id === id || s.code === id);
-    if (!subGroup && isDbConnected()) {
-      try {
-        const rows = await prisma.$queryRawUnsafe(`SELECT * FROM asset_sub_groups WHERE id = '${id.replace(/'/g, "''")}' OR code = '${id.replace(/'/g, "''")}'`);
-        if (rows && rows.length > 0) subGroup = rows[0];
-      } catch (_) {}
-    }
+    let subGroup = dbSubGroup || allSubGroups.find(s =>
+      s.id === id || (s.code === id && (!tenantCompanyId || s.companyId === tenantCompanyId || !s.companyId))
+    );
 
+    const targetId = subGroup?.id || id;
+    const ownerCompanyId = subGroup?.companyId || tenantCompanyId || null;
+    const companyWhere = sqlCompanyClause(ownerCompanyId);
     const subGroupName = (req.query.name || req.body?.name || subGroup?.name || '').trim();
     const subGroupCode = (req.query.code || req.body?.code || subGroup?.code || '').trim();
 
-    // Check child dependencies:
+    // Check child dependencies strictly within the owner company:
     // 1. Categories linked to this sub group
     let categoriesCount = 0;
     if (isDbConnected()) {
       try {
+        const catParts = [`assetSubGroupId = '${escapeSql(targetId)}'`];
+        if (id !== targetId) catParts.push(`assetSubGroupId = '${escapeSql(id)}'`);
+        if (subGroupCode) {
+          catParts.push(`assetSubGroupId = '${escapeSql(subGroupCode)}'`, `description LIKE '%[[]class:${escapeSql(subGroupCode)}]%'`);
+        }
+        if (subGroupName) {
+          catParts.push(`description LIKE '%[[]class:${escapeSql(subGroupName)}]%'`);
+        }
         const catRows = await prisma.$queryRawUnsafe(`
           SELECT COUNT(*) as cnt FROM categories
-          WHERE assetSubGroupId = '${id.replace(/'/g, "''")}'
-             ${subGroupCode ? `OR assetSubGroupId = '${subGroupCode.replace(/'/g, "''")}'` : ''}
-             ${subGroupName ? `OR description LIKE '%[[]class:${subGroupName.replace(/'/g, "''")}]%'` : ''}
-             ${subGroupCode ? `OR description LIKE '%[[]class:${subGroupCode.replace(/'/g, "''")}]%'` : ''}
+          WHERE (${catParts.join(' OR ')})
+          ${companyWhere}
         `);
         categoriesCount = Number(catRows?.[0]?.cnt || 0);
       } catch (dbErr) {
@@ -3378,10 +3524,13 @@ export async function deleteAssetSubGroup(req, res, next) {
     let assetsCount = 0;
     if (isDbConnected()) {
       try {
+        const assetParts = [`assetClassId = '${escapeSql(targetId)}'`];
+        if (id !== targetId) assetParts.push(`assetClassId = '${escapeSql(id)}'`);
+        if (subGroupCode) assetParts.push(`assetClassId = '${escapeSql(subGroupCode)}'`);
         const assetRows = await prisma.$queryRawUnsafe(`
           SELECT COUNT(*) as cnt FROM assets
-          WHERE assetClassId = '${id.replace(/'/g, "''")}'
-             OR assetClassId = '${subGroupCode.replace(/'/g, "''")}'
+          WHERE (${assetParts.join(' OR ')})
+          ${companyWhere}
         `);
         assetsCount = Number(assetRows?.[0]?.cnt || 0);
       } catch (_) {}
@@ -3410,22 +3559,24 @@ export async function deleteAssetSubGroup(req, res, next) {
           await prisma.$executeRawUnsafe(`
             UPDATE asset_sub_groups
             SET active = 0, status = 'Inactive', updatedAt = CURRENT_TIMESTAMP
-            WHERE id = '${id.replace(/'/g, "''")}' OR code = '${id.replace(/'/g, "''")}'
+            WHERE id = '${escapeSql(targetId)}' ${companyWhere}
           `);
           await prisma.$executeRawUnsafe(`
             UPDATE categories
             SET active = 0
-            WHERE assetSubGroupId = '${id.replace(/'/g, "''")}'
-               ${subGroupCode ? `OR assetSubGroupId = '${subGroupCode.replace(/'/g, "''")}'` : ''}
-               ${subGroupName ? `OR description LIKE '%[[]class:${subGroupName.replace(/'/g, "''")}]%'` : ''}
-               ${subGroupCode ? `OR description LIKE '%[[]class:${subGroupCode.replace(/'/g, "''")}]%'` : ''}
+            WHERE (assetSubGroupId = '${escapeSql(targetId)}'
+               ${subGroupCode ? `OR assetSubGroupId = '${escapeSql(subGroupCode)}'` : ''}
+               ${subGroupName ? `OR description LIKE '%[[]class:${escapeSql(subGroupName)}]%'` : ''}
+               ${subGroupCode ? `OR description LIKE '%[[]class:${escapeSql(subGroupCode)}]%'` : ''})
+            ${companyWhere}
           `).catch(() => null);
           await prisma.$executeRawUnsafe(`
             UPDATE sub_categories
             SET active = 0, updatedAt = CURRENT_TIMESTAMP
-            WHERE assetSubGroupId = '${id.replace(/'/g, "''")}'
-               ${subGroupCode ? `OR assetSubGroupId = '${subGroupCode.replace(/'/g, "''")}'` : ''}
-               ${subGroupName ? `OR assetSubGroupName = '${subGroupName.replace(/'/g, "''")}' OR className = '${subGroupName.replace(/'/g, "''")}'` : ''}
+            WHERE (assetSubGroupId = '${escapeSql(targetId)}'
+               ${subGroupCode ? `OR assetSubGroupId = '${escapeSql(subGroupCode)}'` : ''}
+               ${subGroupName ? `OR assetSubGroupName = '${escapeSql(subGroupName)}' OR className = '${escapeSql(subGroupName)}'` : ''})
+            ${companyWhere}
           `).catch(() => null);
         } catch (_) {}
       }
@@ -3433,7 +3584,7 @@ export async function deleteAssetSubGroup(req, res, next) {
         const fileSubCats = readSubCategoriesFromFile();
         let scChanged = false;
         fileSubCats.forEach(sc => {
-          if (sc.assetSubGroupId === id || (subGroupCode && sc.assetSubGroupId === subGroupCode) || (subGroupName && (sc.assetSubGroupName === subGroupName || sc.className === subGroupName))) {
+          if (matchesCompany(sc, ownerCompanyId) && (sc.assetSubGroupId === targetId || (subGroupCode && sc.assetSubGroupId === subGroupCode) || (subGroupName && (sc.assetSubGroupName === subGroupName || sc.className === subGroupName)))) {
             sc.active = false;
             sc.status = 'Inactive';
             scChanged = true;
@@ -3442,7 +3593,7 @@ export async function deleteAssetSubGroup(req, res, next) {
         if (scChanged) writeSubCategoriesToFile(fileSubCats);
       } catch (_) {}
 
-      const updatedSubGroups = allSubGroups.map(s => (s.id === id || s.code === id) ? { ...s, active: false, status: 'Inactive' } : s);
+      const updatedSubGroups = allSubGroups.map(s => (s.id === targetId && matchesCompany(s, ownerCompanyId)) ? { ...s, active: false, status: 'Inactive' } : s);
       writeAssetSubGroupsToFile(updatedSubGroups);
       return res.json({
         success: true,
@@ -3457,17 +3608,18 @@ export async function deleteAssetSubGroup(req, res, next) {
         await prisma.$executeRawUnsafe(`
           UPDATE assets
           SET assetClassId = NULL
-          WHERE assetClassId = '${id.replace(/'/g, "''")}' OR assetClassId = '${subGroupCode.replace(/'/g, "''")}'
+          WHERE (assetClassId = '${escapeSql(targetId)}' ${subGroupCode ? `OR assetClassId = '${escapeSql(subGroupCode)}'` : ''})
+          ${companyWhere}
         `).catch(() => null);
         await prisma.$executeRawUnsafe(`
           DELETE FROM asset_sub_groups
-          WHERE id = '${id.replace(/'/g, "''")}' OR code = '${id.replace(/'/g, "''")}'
+          WHERE id = '${escapeSql(targetId)}' ${companyWhere}
         `);
       } catch (dbErr) {
         console.warn('DB deleteAssetSubGroup skipped:', dbErr.message);
       }
     }
-    const filtered = allSubGroups.filter(s => s.id !== id && s.code !== id);
+    const filtered = allSubGroups.filter(s => !(s.id === targetId && matchesCompany(s, ownerCompanyId)));
     writeAssetSubGroupsToFile(filtered);
     res.json({ success: true, hardDeleted: true, message: 'Asset Sub Group permanently deleted.' });
   } catch (err) { next(err); }
@@ -3600,6 +3752,7 @@ export async function createSubCategory(req, res, next) {
 
     const newSubCat = {
       id: `scat-${Date.now()}`,
+      companyId: tenantCompanyId || null,
       code: cleanCode,
       name: cleanName,
       categoryId: categoryId || null,
@@ -3690,15 +3843,23 @@ export async function updateSubCategory(req, res, next) {
     const { id } = req.params;
     const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
 
-    if (tenantCompanyId && isDbConnected()) {
+    let dbExistingSc = null;
+    if (isDbConnected()) {
       try {
-        const rows = await prisma.$queryRawUnsafe(`SELECT companyId FROM sub_categories WHERE id = '${id.replace(/'/g, "''")}' OR code = '${id.replace(/'/g, "''")}'`).catch(() => []);
+        const rows = await prisma.$queryRawUnsafe(`
+          SELECT * FROM sub_categories
+          WHERE ${sqlLookupIdOrCode(id, tenantCompanyId)}
+          ORDER BY CASE WHEN id = '${escapeSql(id)}' THEN 0 ELSE 1 END
+        `).catch(() => []);
         if (rows && rows.length > 0) {
-          if (rows[0].companyId && rows[0].companyId !== tenantCompanyId) {
-            return res.status(403).json({ success: false, message: 'Access denied: record belongs to another company.' });
-          }
-          if (!rows[0].companyId && req.user?.role?.code !== 'SUPER_ADMIN') {
-            return res.status(403).json({ success: false, message: 'Cannot modify system default sub categories.' });
+          dbExistingSc = rows[0];
+          if (tenantCompanyId) {
+            if (dbExistingSc.companyId && dbExistingSc.companyId !== tenantCompanyId) {
+              return res.status(403).json({ success: false, message: 'Access denied: record belongs to another company.' });
+            }
+            if (!dbExistingSc.companyId && req.user?.role?.code !== 'SUPER_ADMIN') {
+              return res.status(403).json({ success: false, message: 'Cannot modify system default sub categories.' });
+            }
           }
         }
       } catch (_) {}
@@ -3711,10 +3872,18 @@ export async function updateSubCategory(req, res, next) {
     let cleanSubGroup = assetSubGroupName !== undefined ? assetSubGroupName : className;
     let cleanGroup = assetGroupName !== undefined ? assetGroupName : groupName;
 
+    const current = readSubCategoriesFromFile();
+    const idx = current.findIndex(s =>
+      s.id === id || (s.code === id && (!tenantCompanyId || s.companyId === tenantCompanyId || !s.companyId))
+    );
+    const targetId = dbExistingSc?.id || (idx >= 0 ? current[idx].id : id);
+    const ownerCompanyId = dbExistingSc?.companyId || (idx >= 0 ? current[idx].companyId : null) || tenantCompanyId || null;
+    const companyWhere = sqlCompanyClause(ownerCompanyId);
+
     // Auto-resolve categoryName if categoryId changed or resolvedCatName is missing
     if ((resolvedCatName === undefined || resolvedCatName === '' || resolvedCatName === '-') && categoryId && isDbConnected()) {
       try {
-        const cat = await prisma.category.findUnique({ where: { id: categoryId } }).catch(() => null);
+        const cat = await prisma.category.findFirst({ where: { id: categoryId, ...(ownerCompanyId ? { companyId: ownerCompanyId } : {}) } }).catch(() => null);
         if (cat) {
           resolvedCatName = cat.name;
           if (cleanSubGroup === undefined) {
@@ -3731,60 +3900,52 @@ export async function updateSubCategory(req, res, next) {
 
     const isAct = active !== undefined ? Boolean(active) : (status ? status === 'Active' : undefined);
 
-    const current = readSubCategoriesFromFile();
-    const idx = current.findIndex(s => s.id === id || s.code === id);
-
     if (isAct === true) {
       let targetCatId = categoryId;
       let targetCatName = resolvedCatName;
-      if (!targetCatId && !targetCatName && idx >= 0) {
-        targetCatId = current[idx].categoryId;
-        targetCatName = current[idx].categoryName || current[idx].category;
+      if (!targetCatId && !targetCatName) {
+        if (idx >= 0) {
+          targetCatId = current[idx].categoryId;
+          targetCatName = current[idx].categoryName || current[idx].category;
+        } else if (dbExistingSc) {
+          targetCatId = dbExistingSc.categoryId;
+          targetCatName = dbExistingSc.categoryName;
+        }
       }
-      if (isDbConnected()) {
+      if (isDbConnected() && (targetCatId || targetCatName)) {
         try {
-          if (!targetCatId && !targetCatName) {
-            const row = await prisma.$queryRawUnsafe(`SELECT TOP 1 categoryId, categoryName FROM sub_categories WHERE id = '${id.replace(/'/g, "''")}' OR code = '${id.replace(/'/g, "''")}'`).catch(() => []);
-            if (Array.isArray(row) && row.length > 0) {
-              targetCatId = row[0].categoryId;
-              targetCatName = row[0].categoryName;
+          const cat = await prisma.category.findFirst({
+            where: {
+              ...(ownerCompanyId ? { companyId: ownerCompanyId } : {}),
+              OR: [
+                ...(targetCatId ? [{ id: targetCatId }, { code: targetCatId }] : []),
+                ...(targetCatName ? [{ name: targetCatName }] : [])
+              ]
+            },
+            include: { assetSubGroup: true }
+          }).catch(() => null);
+          if (cat) {
+            if (cat.active === false || cat.status === 'Inactive') {
+              return res.status(400).json({
+                success: false,
+                message: `Cannot activate Sub Category because parent Category "${cat.name}" is inactive.`
+              });
             }
-          }
-          if (targetCatId || targetCatName) {
-            const cat = await prisma.category.findFirst({
-              where: {
-                OR: [
-                  ...(targetCatId ? [{ id: targetCatId }, { code: targetCatId }] : []),
-                  ...(targetCatName ? [{ name: targetCatName }] : [])
-                ]
-              },
-              include: { assetSubGroup: true }
-            }).catch(() => null);
-            if (cat) {
-              if (cat.active === false || cat.status === 'Inactive') {
-                return res.status(400).json({
-                  success: false,
-                  message: `Cannot activate Sub Category because parent Category "${cat.name}" is inactive.`
-                });
-              }
-              if (cat.assetSubGroup && (cat.assetSubGroup.active === false || cat.assetSubGroup.active === 0)) {
-                return res.status(400).json({
-                  success: false,
-                  message: `Cannot activate Sub Category because parent Asset Sub Group "${cat.assetSubGroup.name}" is inactive.`
-                });
-              }
+            if (cat.assetSubGroup && (cat.assetSubGroup.active === false || cat.assetSubGroup.active === 0)) {
+              return res.status(400).json({
+                success: false,
+                message: `Cannot activate Sub Category because parent Asset Sub Group "${cat.assetSubGroup.name}" is inactive.`
+              });
             }
           }
         } catch (_) {}
       }
     }
 
-    const tenantFilter = tenantCompanyId ? `AND (companyId = '${tenantCompanyId}' OR companyId IS NULL)` : '';
-    const strictCodeFilter = tenantCompanyId ? `AND companyId = '${String(tenantCompanyId).replace(/'/g, "''")}'` : '';
-    if (cleanCode && current.some(s => s.id !== id && s.code !== id && (!tenantCompanyId || s.companyId === tenantCompanyId) && (s.code || '').toUpperCase() === cleanCode)) {
+    if (cleanCode && current.some(s => s.id !== targetId && matchesCompany(s, ownerCompanyId) && (s.code || '').toUpperCase() === cleanCode)) {
       return res.status(409).json({ success: false, message: `Another Sub Category with code "${cleanCode}" already exists.` });
     }
-    if (cleanName && current.some(s => s.id !== id && s.code !== id && (!tenantCompanyId || s.companyId === tenantCompanyId) && (s.name || '').toLowerCase() === cleanName.toLowerCase())) {
+    if (cleanName && current.some(s => s.id !== targetId && matchesCompany(s, ownerCompanyId) && (s.name || '').toLowerCase() === cleanName.toLowerCase())) {
       return res.status(409).json({ success: false, message: `Another Sub Category with name "${cleanName}" already exists.` });
     }
 
@@ -3792,7 +3953,7 @@ export async function updateSubCategory(req, res, next) {
       try {
         if (cleanCode) {
           const dupCode = await prisma.$queryRawUnsafe(
-            `SELECT id FROM sub_categories WHERE id != '${id.replace(/'/g, "''")}' AND code != '${id.replace(/'/g, "''")}' AND UPPER(code) = '${cleanCode.replace(/'/g, "''")}' ${strictCodeFilter}`
+            `SELECT id FROM sub_categories WHERE id != '${escapeSql(targetId)}' AND UPPER(code) = '${escapeSql(cleanCode)}' ${companyWhere}`
           );
           if (Array.isArray(dupCode) && dupCode.length > 0) {
             return res.status(409).json({ success: false, message: `Another Sub Category with code "${cleanCode}" already exists.` });
@@ -3800,7 +3961,7 @@ export async function updateSubCategory(req, res, next) {
         }
         if (cleanName) {
           const dupName = await prisma.$queryRawUnsafe(
-            `SELECT id FROM sub_categories WHERE id != '${id.replace(/'/g, "''")}' AND code != '${id.replace(/'/g, "''")}' AND UPPER(name) = '${cleanName.toUpperCase().replace(/'/g, "''")}' ${tenantFilter}`
+            `SELECT id FROM sub_categories WHERE id != '${escapeSql(targetId)}' AND UPPER(name) = '${escapeSql(cleanName.toUpperCase())}' ${companyWhere}`
           );
           if (Array.isArray(dupName) && dupName.length > 0) {
             return res.status(409).json({ success: false, message: `Another Sub Category with name "${cleanName}" already exists.` });
@@ -3822,25 +3983,25 @@ export async function updateSubCategory(req, res, next) {
     if (isDbConnected()) {
       try {
         const sets = [];
-        if (cleanCode) sets.push(`code = '${cleanCode.replace(/'/g, "''")}'`);
-        if (cleanName) sets.push(`name = '${cleanName.replace(/'/g, "''")}'`);
-        if (categoryId !== undefined) sets.push(`categoryId = ${categoryId ? `'${String(categoryId).replace(/'/g, "''")}'` : 'NULL'}`);
-        if (resolvedCatName !== undefined) sets.push(`categoryName = '${resolvedCatName.replace(/'/g, "''")}'`);
-        if (assetSubGroupId !== undefined) sets.push(`assetSubGroupId = ${assetSubGroupId ? `'${String(assetSubGroupId).replace(/'/g, "''")}'` : 'NULL'}`);
-        if (cleanSubGroup !== undefined) sets.push(`assetSubGroupName = '${cleanSubGroup.replace(/'/g, "''")}'`);
-        if (assetGroupId !== undefined) sets.push(`assetGroupId = ${assetGroupId ? `'${String(assetGroupId).replace(/'/g, "''")}'` : 'NULL'}`);
-        if (cleanGroup !== undefined) sets.push(`assetGroupName = '${cleanGroup.replace(/'/g, "''")}'`);
-        if (description !== undefined) sets.push(`description = '${description.replace(/'/g, "''")}'`);
+        if (cleanCode) sets.push(`code = '${escapeSql(cleanCode)}'`);
+        if (cleanName) sets.push(`name = '${escapeSql(cleanName)}'`);
+        if (categoryId !== undefined) sets.push(`categoryId = ${categoryId ? `'${escapeSql(categoryId)}'` : 'NULL'}`);
+        if (resolvedCatName !== undefined) sets.push(`categoryName = '${escapeSql(resolvedCatName)}'`);
+        if (assetSubGroupId !== undefined) sets.push(`assetSubGroupId = ${assetSubGroupId ? `'${escapeSql(assetSubGroupId)}'` : 'NULL'}`);
+        if (cleanSubGroup !== undefined) sets.push(`assetSubGroupName = '${escapeSql(cleanSubGroup)}'`);
+        if (assetGroupId !== undefined) sets.push(`assetGroupId = ${assetGroupId ? `'${escapeSql(assetGroupId)}'` : 'NULL'}`);
+        if (cleanGroup !== undefined) sets.push(`assetGroupName = '${escapeSql(cleanGroup)}'`);
+        if (description !== undefined) sets.push(`description = '${escapeSql(description)}'`);
         if (isAct !== undefined) sets.push(`active = ${isAct ? 1 : 0}`);
         if (cleanLifeInMonths !== undefined) sets.push(`lifeInMonths = ${cleanLifeInMonths}`);
-        if (cleanPrefix !== undefined) sets.push(`prefix = ${cleanPrefix ? `'${cleanPrefix.replace(/'/g, "''")}'` : 'NULL'}`);
+        if (cleanPrefix !== undefined) sets.push(`prefix = ${cleanPrefix ? `'${escapeSql(cleanPrefix)}'` : 'NULL'}`);
         if (cleanMinCap !== undefined) sets.push(`minCapitalizationValue = ${cleanMinCap}`);
         sets.push(`updatedAt = CURRENT_TIMESTAMP`);
 
         await prisma.$executeRawUnsafe(`
           UPDATE sub_categories
           SET ${sets.join(', ')}
-          WHERE id = '${id.replace(/'/g, "''")}' OR code = '${id.replace(/'/g, "''")}'
+          WHERE id = '${escapeSql(targetId)}' ${companyWhere}
         `);
       } catch (dbErr) {
         console.warn('DB updateSubCategory skipped:', dbErr.message);
@@ -3872,14 +4033,22 @@ export async function deleteSubCategory(req, res, next) {
     await ensureSubCategoriesTable();
     const { id } = req.params;
     const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
-    if (tenantCompanyId && isDbConnected()) {
-      const rows = await prisma.$queryRawUnsafe(`SELECT companyId FROM sub_categories WHERE id = '${id.replace(/'/g, "''")}' OR code = '${id.replace(/'/g, "''")}'`).catch(() => []);
+    let dbSubCat = null;
+    if (isDbConnected()) {
+      const rows = await prisma.$queryRawUnsafe(`
+        SELECT * FROM sub_categories
+        WHERE ${sqlLookupIdOrCode(id, tenantCompanyId)}
+        ORDER BY CASE WHEN id = '${escapeSql(id)}' THEN 0 ELSE 1 END
+      `).catch(() => []);
       if (rows && rows.length > 0) {
-        if (rows[0].companyId && rows[0].companyId !== tenantCompanyId) {
-          return res.status(403).json({ success: false, message: 'Access denied: record belongs to another company.' });
-        }
-        if (!rows[0].companyId && req.user?.role?.code !== 'SUPER_ADMIN') {
-          return res.status(403).json({ success: false, message: 'Cannot delete system default sub categories.' });
+        dbSubCat = rows[0];
+        if (tenantCompanyId) {
+          if (dbSubCat.companyId && dbSubCat.companyId !== tenantCompanyId) {
+            return res.status(403).json({ success: false, message: 'Access denied: record belongs to another company.' });
+          }
+          if (!dbSubCat.companyId && req.user?.role?.code !== 'SUPER_ADMIN') {
+            return res.status(403).json({ success: false, message: 'Cannot delete system default sub categories.' });
+          }
         }
       }
     }
@@ -3888,26 +4057,28 @@ export async function deleteSubCategory(req, res, next) {
     const deactivateOnly = action === 'deactivate';
 
     const allSubCats = readSubCategoriesFromFile();
-    let subCat = allSubCats.find(s => s.id === id || s.code === id);
-    if (!subCat && isDbConnected()) {
-      try {
-        const rows = await prisma.$queryRawUnsafe(`SELECT * FROM sub_categories WHERE id = '${id.replace(/'/g, "''")}' OR code = '${id.replace(/'/g, "''")}'`);
-        if (rows && rows.length > 0) subCat = rows[0];
-      } catch (_) {}
-    }
+    let subCat = dbSubCat || allSubCats.find(s =>
+      s.id === id || (s.code === id && (!tenantCompanyId || s.companyId === tenantCompanyId || !s.companyId))
+    );
 
+    const targetId = subCat?.id || id;
+    const ownerCompanyId = subCat?.companyId || tenantCompanyId || null;
+    const companyWhere = sqlCompanyClause(ownerCompanyId);
     const subCatName = (req.query.name || req.body?.name || subCat?.name || '').trim();
     const subCatCode = (req.query.code || req.body?.code || subCat?.code || '').trim();
 
-    // Check dependencies:
+    // Check dependencies strictly within the owner company:
     // 1. Assets linked to this sub category
     let assetsCount = 0;
     if (isDbConnected()) {
       try {
+        const assetParts = [`subCategoryId = '${escapeSql(targetId)}'`];
+        if (id !== targetId) assetParts.push(`subCategoryId = '${escapeSql(id)}'`);
+        if (subCatCode) assetParts.push(`subCategoryId = '${escapeSql(subCatCode)}'`);
         const assetRows = await prisma.$queryRawUnsafe(`
           SELECT COUNT(*) as cnt FROM assets
-          WHERE subCategoryId = '${id.replace(/'/g, "''")}'
-             OR subCategoryId = '${subCatCode.replace(/'/g, "''")}'
+          WHERE (${assetParts.join(' OR ')})
+          ${companyWhere}
         `);
         assetsCount = Number(assetRows?.[0]?.cnt || 0);
       } catch (_) {}
@@ -3917,11 +4088,16 @@ export async function deleteSubCategory(req, res, next) {
     let itemsCount = 0;
     if (isDbConnected()) {
       try {
+        const itemParts = [`subCategoryId = '${escapeSql(targetId)}'`];
+        if (id !== targetId) itemParts.push(`subCategoryId = '${escapeSql(id)}'`);
+        if (subCatCode) itemParts.push(`subCategoryId = '${escapeSql(subCatCode)}'`);
+        if (subCatName) {
+          itemParts.push(`(subCategoryName IS NOT NULL AND (subCategoryName = '${escapeSql(subCatName)}' OR UPPER(subCategoryName) = '${escapeSql(subCatName.toUpperCase())}'))`);
+        }
         const itemRows = await prisma.$queryRawUnsafe(`
           SELECT COUNT(*) as cnt FROM item_masters
-          WHERE subCategoryId = '${id.replace(/'/g, "''")}'
-             OR subCategoryId = '${subCatCode.replace(/'/g, "''")}'
-             OR (subCategoryName IS NOT NULL AND (subCategoryName = '${subCatName.replace(/'/g, "''")}' OR UPPER(subCategoryName) = '${subCatName.toUpperCase().replace(/'/g, "''")}'))
+          WHERE (${itemParts.join(' OR ')})
+          ${companyWhere}
         `);
         itemsCount = Number(itemRows?.[0]?.cnt || 0);
       } catch (_) {}
@@ -3932,8 +4108,10 @@ export async function deleteSubCategory(req, res, next) {
       if (fs.existsSync(itemMastersPath)) {
         const items = JSON.parse(fs.readFileSync(itemMastersPath, 'utf8'));
         const matched = items.filter(it =>
-          (it.subCategoryId && (it.subCategoryId === id || it.subCategoryId === subCatCode)) ||
-          (subCatName && it.subCategoryName && it.subCategoryName.trim().toLowerCase() === subCatName.toLowerCase())
+          matchesCompany(it, ownerCompanyId) && (
+            (it.subCategoryId && (it.subCategoryId === targetId || it.subCategoryId === id || (subCatCode && it.subCategoryId === subCatCode))) ||
+            (subCatName && it.subCategoryName && it.subCategoryName.trim().toLowerCase() === subCatName.toLowerCase())
+          )
         );
         if (matched.length > itemsCount) itemsCount = matched.length;
       }
@@ -3961,11 +4139,11 @@ export async function deleteSubCategory(req, res, next) {
           await prisma.$executeRawUnsafe(`
             UPDATE sub_categories
             SET active = 0, status = 'Inactive', updatedAt = CURRENT_TIMESTAMP
-            WHERE id = '${id.replace(/'/g, "''")}' OR code = '${id.replace(/'/g, "''")}'
+            WHERE id = '${escapeSql(targetId)}' ${companyWhere}
           `);
         } catch (_) {}
       }
-      const updatedSubCats = allSubCats.map(s => (s.id === id || s.code === id) ? { ...s, active: false, status: 'Inactive' } : s);
+      const updatedSubCats = allSubCats.map(s => (s.id === targetId && matchesCompany(s, ownerCompanyId)) ? { ...s, active: false, status: 'Inactive' } : s);
       writeSubCategoriesToFile(updatedSubCats);
       return res.json({
         success: true,
@@ -3980,22 +4158,22 @@ export async function deleteSubCategory(req, res, next) {
         await prisma.$executeRawUnsafe(`
           UPDATE assets
           SET subCategoryId = NULL
-          WHERE subCategoryId = '${id.replace(/'/g, "''")}'
+          WHERE subCategoryId = '${escapeSql(targetId)}' ${companyWhere}
         `).catch(() => null);
         await prisma.$executeRawUnsafe(`
           UPDATE item_masters
           SET subCategoryId = NULL
-          WHERE subCategoryId = '${id.replace(/'/g, "''")}'
+          WHERE subCategoryId = '${escapeSql(targetId)}' ${companyWhere}
         `).catch(() => null);
         await prisma.$executeRawUnsafe(`
           DELETE FROM sub_categories
-          WHERE id = '${id.replace(/'/g, "''")}' OR code = '${id.replace(/'/g, "''")}'
+          WHERE id = '${escapeSql(targetId)}' ${companyWhere}
         `);
       } catch (dbErr) {
         console.warn('DB deleteSubCategory skipped:', dbErr.message);
       }
     }
-    const filtered = allSubCats.filter(s => s.id !== id && s.code !== id);
+    const filtered = allSubCats.filter(s => !(s.id === targetId && matchesCompany(s, ownerCompanyId)));
     writeSubCategoriesToFile(filtered);
     res.json({ success: true, hardDeleted: true, message: 'Sub Category permanently deleted.' });
   } catch (err) { next(err); }
@@ -4391,7 +4569,9 @@ export async function deleteManufacturer(req, res, next) {
     if (isDbConnected()) {
       try {
         const rows = await prisma.$queryRawUnsafe(`
-          SELECT TOP 1 * FROM manufacturers WHERE id = '${id.replace(/'/g, "''")}'
+          SELECT TOP 1 * FROM manufacturers
+          WHERE ${sqlLookupIdOrCode(id, tenantCompanyId)}
+          ORDER BY CASE WHEN id = '${escapeSql(id)}' THEN 0 ELSE 1 END
         `);
         if (Array.isArray(rows) && rows.length > 0) {
           dbMfr = rows[0];
@@ -4407,10 +4587,14 @@ export async function deleteManufacturer(req, res, next) {
       } catch (_) {}
     }
 
-    let mfr = inMemoryManufacturers.find(m => m.id === id || m.code === id);
+    let mfr = inMemoryManufacturers.find(m =>
+      m.id === id || (m.code === id && (!tenantCompanyId || m.companyId === tenantCompanyId || !m.companyId))
+    );
     if (!mfr && !dbMfr) return res.status(404).json({ success: false, message: 'Manufacturer not found' });
 
     const targetId = dbMfr?.id || mfr?.id || id;
+    const ownerCompanyId = dbMfr?.companyId || mfr?.companyId || tenantCompanyId || null;
+    const companyWhere = sqlCompanyClause(ownerCompanyId);
     const action = req.query.action;
     const force = req.query.force === 'true' || action === 'force_delete';
     const deactivateOnly = action === 'deactivate';
@@ -4422,9 +4606,9 @@ export async function deleteManufacturer(req, res, next) {
     if (isDbConnected()) {
       try {
         const [aRows, mRows, bRows] = await Promise.all([
-          prisma.$queryRawUnsafe(`SELECT COUNT(*) as cnt FROM assets WHERE manufacturerId = '${targetId.replace(/'/g, "''")}'`).catch(() => []),
-          prisma.$queryRawUnsafe(`SELECT COUNT(*) as cnt FROM asset_models WHERE manufacturerId = '${targetId.replace(/'/g, "''")}'`).catch(() => []),
-          prisma.$queryRawUnsafe(`SELECT COUNT(*) as cnt FROM brands WHERE manufacturerId = '${targetId.replace(/'/g, "''")}'`).catch(() => [])
+          prisma.$queryRawUnsafe(`SELECT COUNT(*) as cnt FROM assets WHERE manufacturerId = '${escapeSql(targetId)}' ${companyWhere}`).catch(() => []),
+          prisma.$queryRawUnsafe(`SELECT COUNT(*) as cnt FROM asset_models WHERE manufacturerId = '${escapeSql(targetId)}' ${companyWhere}`).catch(() => []),
+          prisma.$queryRawUnsafe(`SELECT COUNT(*) as cnt FROM brands WHERE manufacturerId = '${escapeSql(targetId)}' ${companyWhere}`).catch(() => [])
         ]);
         assetsCount = Number(aRows?.[0]?.cnt || 0);
         modelCount = Number(mRows?.[0]?.cnt || 0);
@@ -4450,7 +4634,7 @@ export async function deleteManufacturer(req, res, next) {
 
     if (deactivateOnly) {
       if (isDbConnected() && dbMfr) {
-        await prisma.$executeRawUnsafe(`UPDATE manufacturers SET active = 0, updatedAt = CURRENT_TIMESTAMP WHERE id = '${targetId.replace(/'/g, "''")}'`).catch(() => null);
+        await prisma.$executeRawUnsafe(`UPDATE manufacturers SET active = 0, updatedAt = CURRENT_TIMESTAMP WHERE id = '${escapeSql(targetId)}' ${companyWhere}`).catch(() => null);
       }
       if (mfr) {
         mfr.active = false;
@@ -4459,18 +4643,18 @@ export async function deleteManufacturer(req, res, next) {
       return res.json({ success: true, deactivated: true, message: `Manufacturer deactivated successfully (${totalLinked} linked records preserved).` });
     }
 
-    inMemoryManufacturers = inMemoryManufacturers.filter(m => m.id !== targetId && m.id !== id);
+    inMemoryManufacturers = inMemoryManufacturers.filter(m => !(m.id === targetId && matchesCompany(m, ownerCompanyId)));
     writeManufacturersToFile(inMemoryManufacturers);
 
     if (isDbConnected() && dbMfr) {
       try {
         if (force) {
-          await prisma.$executeRawUnsafe(`UPDATE assets SET manufacturerId = NULL WHERE manufacturerId = '${targetId.replace(/'/g, "''")}'`).catch(() => null);
-          await prisma.$executeRawUnsafe(`UPDATE assets SET modelId = NULL WHERE modelId IN (SELECT id FROM asset_models WHERE manufacturerId = '${targetId.replace(/'/g, "''")}')`).catch(() => null);
-          await prisma.$executeRawUnsafe(`DELETE FROM asset_models WHERE manufacturerId = '${targetId.replace(/'/g, "''")}'`).catch(() => null);
-          await prisma.$executeRawUnsafe(`UPDATE brands SET manufacturerId = NULL WHERE manufacturerId = '${targetId.replace(/'/g, "''")}'`).catch(() => null);
+          await prisma.$executeRawUnsafe(`UPDATE assets SET manufacturerId = NULL WHERE manufacturerId = '${escapeSql(targetId)}' ${companyWhere}`).catch(() => null);
+          await prisma.$executeRawUnsafe(`UPDATE assets SET modelId = NULL WHERE modelId IN (SELECT id FROM asset_models WHERE manufacturerId = '${escapeSql(targetId)}' ${companyWhere}) ${companyWhere}`).catch(() => null);
+          await prisma.$executeRawUnsafe(`DELETE FROM asset_models WHERE manufacturerId = '${escapeSql(targetId)}' ${companyWhere}`).catch(() => null);
+          await prisma.$executeRawUnsafe(`UPDATE brands SET manufacturerId = NULL WHERE manufacturerId = '${escapeSql(targetId)}' ${companyWhere}`).catch(() => null);
         }
-        await prisma.$executeRawUnsafe(`DELETE FROM manufacturers WHERE id = '${targetId.replace(/'/g, "''")}'`);
+        await prisma.$executeRawUnsafe(`DELETE FROM manufacturers WHERE id = '${escapeSql(targetId)}' ${companyWhere}`);
       } catch (dbErr) {
         console.error('DB delete manufacturer failed:', dbErr.message);
       }
@@ -5451,10 +5635,17 @@ export async function deleteEmployee(req, res, next) {
 
     if (isDbConnected()) {
       const emp = await prisma.employee.findFirst({
-        where: { OR: [{ id }, { employeeCode: id }] }
+        where: {
+          OR: [
+            { id },
+            ...(tenantCompanyId ? [{ employeeCode: id, companyId: tenantCompanyId }] : [{ employeeCode: id }])
+          ]
+        }
       }).catch(() => null);
 
       const actualId = emp?.id || id;
+      const ownerCompanyId = emp?.companyId || tenantCompanyId || null;
+      const prismaCompanyFilter = ownerCompanyId ? { companyId: ownerCompanyId } : {};
       if (tenantCompanyId && emp) {
         if (emp.companyId && emp.companyId !== tenantCompanyId) {
           return res.status(403).json({ success: false, message: 'Access denied: employee belongs to another company.' });
@@ -5462,7 +5653,7 @@ export async function deleteEmployee(req, res, next) {
       }
 
       const [assetsCount, assignmentsCount, transfersCount] = await Promise.all([
-        prisma.asset.count({ where: { custodianId: actualId } }).catch(() => 0),
+        prisma.asset.count({ where: { ...prismaCompanyFilter, custodianId: actualId } }).catch(() => 0),
         prisma.custodyAssignment.count({ where: { custodianId: actualId } }).catch(() => 0),
         prisma.assetTransfer.count({
           where: {
@@ -5495,12 +5686,12 @@ export async function deleteEmployee(req, res, next) {
 
       // Hard delete:
       if (force && totalLinked > 0) {
-        await prisma.asset.updateMany({ where: { custodianId: actualId }, data: { custodianId: null } }).catch(() => null);
+        await prisma.asset.updateMany({ where: { ...prismaCompanyFilter, custodianId: actualId }, data: { custodianId: null } }).catch(() => null);
         await prisma.custodyAssignment.deleteMany({ where: { custodianId: actualId } }).catch(() => null);
         await prisma.assetTransfer.updateMany({ where: { fromCustodianId: actualId }, data: { fromCustodianId: null } }).catch(() => null);
         await prisma.assetTransfer.updateMany({ where: { toCustodianId: actualId }, data: { toCustodianId: null } }).catch(() => null);
         await prisma.stocktakeObservation.updateMany({ where: { observedCustodianId: actualId }, data: { observedCustodianId: null } }).catch(() => null);
-        await prisma.user.updateMany({ where: { employeeId: actualId }, data: { employeeId: null } }).catch(() => null);
+        await prisma.user.updateMany({ where: { ...prismaCompanyFilter, employeeId: actualId }, data: { employeeId: null } }).catch(() => null);
       }
 
       if (emp) {
@@ -5767,9 +5958,10 @@ export async function deleteMasterEntity(req, res, next) {
       return res.status(400).json({ success: false, message: `Unsupported entity type: ${entityType}` });
     }
     const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
-    if (tenantCompanyId && isDbConnected()) {
-      const record = await prisma[modelName].findUnique({ where: { id } }).catch(() => null);
-      if (record) {
+    let record = null;
+    if (isDbConnected()) {
+      record = await prisma[modelName].findUnique({ where: { id } }).catch(() => null);
+      if (tenantCompanyId && record) {
         if (entityType === 'company' && id !== tenantCompanyId) {
           return res.status(403).json({ success: false, message: 'Access denied: cannot delete another company.' });
         }
@@ -5781,9 +5973,11 @@ export async function deleteMasterEntity(req, res, next) {
         }
       }
     }
+    const ownerCompanyId = record?.companyId || tenantCompanyId || null;
+    const companyFilter = ownerCompanyId ? { companyId: ownerCompanyId } : {};
 
     if (entityType === 'category') {
-      const assetCount = await prisma.asset.count({ where: { categoryId: id } });
+      const assetCount = await prisma.asset.count({ where: { ...companyFilter, categoryId: id } });
       if (assetCount > 0) {
         return res.status(400).json({
           success: false,
@@ -5791,7 +5985,7 @@ export async function deleteMasterEntity(req, res, next) {
         });
       }
     } else if (entityType === 'site') {
-      const assetCount = await prisma.asset.count({ where: { siteId: id } });
+      const assetCount = await prisma.asset.count({ where: { ...companyFilter, siteId: id } });
       if (assetCount > 0) {
         return res.status(400).json({
           success: false,
@@ -5799,7 +5993,7 @@ export async function deleteMasterEntity(req, res, next) {
         });
       }
     } else if (entityType === 'building') {
-      const assetCount = await prisma.asset.count({ where: { buildingId: id } });
+      const assetCount = await prisma.asset.count({ where: { ...companyFilter, buildingId: id } });
       if (assetCount > 0) {
         return res.status(400).json({
           success: false,
@@ -5807,9 +6001,9 @@ export async function deleteMasterEntity(req, res, next) {
         });
       }
     } else if (entityType === 'department') {
-      const assetCount = await prisma.asset.count({ where: { departmentId: id } }).catch(() => 0);
-      const costCenterCount = await prisma.section.count({ where: { departmentId: id } }).catch(() => 0);
-      const userCount = await prisma.user.count({ where: { departmentId: id } }).catch(() => 0);
+      const assetCount = await prisma.asset.count({ where: { ...companyFilter, departmentId: id } }).catch(() => 0);
+      const costCenterCount = await prisma.section.count({ where: { ...companyFilter, departmentId: id } }).catch(() => 0);
+      const userCount = await prisma.user.count({ where: { ...companyFilter, departmentId: id } }).catch(() => 0);
       const totalLinked = assetCount + costCenterCount + userCount;
       if (totalLinked > 0) {
         const parts = [];
@@ -5830,7 +6024,7 @@ export async function deleteMasterEntity(req, res, next) {
         });
       }
     } else if (entityType === 'employee') {
-      const assetCount = await prisma.asset.count({ where: { custodianId: id } });
+      const assetCount = await prisma.asset.count({ where: { ...companyFilter, custodianId: id } });
       if (assetCount > 0) {
         return res.status(400).json({
           success: false,
@@ -5838,14 +6032,14 @@ export async function deleteMasterEntity(req, res, next) {
         });
       }
     } else if (entityType === 'manufacturer') {
-      const modelCount = await prisma.assetModel.count({ where: { manufacturerId: id } });
+      const modelCount = await prisma.assetModel.count({ where: { ...companyFilter, manufacturerId: id } });
       if (modelCount > 0) {
         return res.status(400).json({
           success: false,
           message: `This manufacturer is referenced by ${modelCount} asset model(s) and cannot be deleted.`
         });
       }
-      const brandCount = await prisma.brand.count({ where: { manufacturerId: id } }).catch(() => 0);
+      const brandCount = await prisma.brand.count({ where: { ...companyFilter, manufacturerId: id } }).catch(() => 0);
       if (brandCount > 0) {
         return res.status(400).json({
           success: false,
@@ -7263,21 +7457,28 @@ export async function updateItemMaster(req, res, next) {
 
     if (tenantCompanyId && isDbConnected()) {
       try {
-        const safeId = (id || '').replace(/'/g, "''");
-        const rows = await prisma.$queryRawUnsafe(`SELECT companyId FROM item_masters WHERE id = '${safeId}' OR itemCode = '${safeId}'`).catch(() => []);
+        const rows = await prisma.$queryRawUnsafe(`
+          SELECT companyId FROM item_masters
+          WHERE ${sqlLookupIdOrCode(id, tenantCompanyId, 'itemCode')}
+          ORDER BY CASE WHEN id = '${escapeSql(id)}' THEN 0 ELSE 1 END
+        `).catch(() => []);
         if (rows && rows.length > 0 && rows[0].companyId && rows[0].companyId !== tenantCompanyId) {
           return res.status(403).json({ success: false, message: 'Access denied: record belongs to another company.' });
         }
       } catch (_) {}
     }
 
-    let idx = inMemoryItemMasters.findIndex(i => i.id === id || i.itemCode === id);
+    let idx = inMemoryItemMasters.findIndex(i =>
+      i.id === id || (i.itemCode === id && (!tenantCompanyId || i.companyId === tenantCompanyId || !i.companyId))
+    );
     if (idx !== -1 && tenantCompanyId && inMemoryItemMasters[idx].companyId && inMemoryItemMasters[idx].companyId !== tenantCompanyId) {
       return res.status(403).json({ success: false, message: 'Access denied: record belongs to another company.' });
     }
     if (idx === -1) {
       inMemoryItemMasters = readItemMastersFromFile();
-      idx = inMemoryItemMasters.findIndex(i => i.id === id || i.itemCode === id);
+      idx = inMemoryItemMasters.findIndex(i =>
+        i.id === id || (i.itemCode === id && (!tenantCompanyId || i.companyId === tenantCompanyId || !i.companyId))
+      );
       if (idx !== -1 && tenantCompanyId && inMemoryItemMasters[idx].companyId && inMemoryItemMasters[idx].companyId !== tenantCompanyId) {
         return res.status(403).json({ success: false, message: 'Access denied: record belongs to another company.' });
       }
@@ -7286,12 +7487,16 @@ export async function updateItemMaster(req, res, next) {
     if (idx === -1 && isDbConnected()) {
       try {
         await ensureItemMastersTable();
-        const safeId = (id || '').replace(/'/g, "''");
-        const rows = await prisma.$queryRawUnsafe(`SELECT * FROM item_masters WHERE id = '${safeId}' OR itemCode = '${safeId}'`);
+        const rows = await prisma.$queryRawUnsafe(`
+          SELECT TOP 1 * FROM item_masters
+          WHERE ${sqlLookupIdOrCode(id, tenantCompanyId, 'itemCode')}
+          ORDER BY CASE WHEN id = '${escapeSql(id)}' THEN 0 ELSE 1 END
+        `);
         if (Array.isArray(rows) && rows.length > 0) {
           const r = rows[0];
           inMemoryItemMasters.push({
             id: r.id,
+            companyId: r.companyId || null,
             itemCode: r.itemCode,
             itemName: r.itemName,
             supplierBarcode: r.supplierBarcode || '',
@@ -7329,6 +7534,7 @@ export async function updateItemMaster(req, res, next) {
         const cleanCode = (req.body.itemCode && req.body.itemCode.trim()) ? req.body.itemCode.trim().toUpperCase() : id;
         const upserted = {
           id,
+          companyId: tenantCompanyId || null,
           itemCode: cleanCode,
           itemName: cleanName,
           supplierBarcode: req.body.supplierBarcode || '',
@@ -7361,12 +7567,14 @@ export async function updateItemMaster(req, res, next) {
     }
 
     const existing = inMemoryItemMasters[idx];
+    const ownerCompanyId = existing.companyId || tenantCompanyId || null;
+    const companyWhere = sqlCompanyClause(ownerCompanyId);
     const cleanCode = req.body.itemCode ? req.body.itemCode.trim().toUpperCase() : existing.itemCode;
     const cleanName = req.body.itemName ? req.body.itemName.trim() : existing.itemName;
     const cleanBarcode = req.body.supplierBarcode !== undefined ? req.body.supplierBarcode.trim() : (existing.supplierBarcode || '');
 
-    // Duplicate check on Item Code excluding current (scoped to tenant)
-    const tenantItems = inMemoryItemMasters.filter(i => !tenantCompanyId || !i.companyId || i.companyId === tenantCompanyId);
+    // Duplicate check on Item Code excluding current (scoped to owner company)
+    const tenantItems = inMemoryItemMasters.filter(i => matchesCompany(i, ownerCompanyId));
 
     if (cleanCode && tenantItems.some(i => i.id !== existing.id && (i.itemCode || '').trim().toUpperCase() === cleanCode)) {
       return res.status(409).json({ success: false, message: `Another item with Item Code "${cleanCode}" already exists.` });
@@ -7384,11 +7592,9 @@ export async function updateItemMaster(req, res, next) {
 
     if (isDbConnected() && (cleanCode || cleanName || cleanBarcode)) {
       try {
-        const tenantFilter = tenantCompanyId ? `AND (companyId = '${tenantCompanyId.replace(/'/g, "''")}' OR companyId IS NULL)` : '';
-        const safeId = (id || '').replace(/'/g, "''");
         if (cleanCode) {
           const dupCode = await prisma.$queryRawUnsafe(
-            `SELECT id FROM item_masters WHERE id != '${safeId}' AND itemCode != '${safeId}' AND UPPER(itemCode) = '${cleanCode.replace(/'/g, "''")}' ${tenantFilter}`
+            `SELECT id FROM item_masters WHERE id != '${escapeSql(existing.id)}' AND UPPER(itemCode) = '${escapeSql(cleanCode)}' ${companyWhere}`
           );
           if (Array.isArray(dupCode) && dupCode.length > 0) {
             return res.status(409).json({ success: false, message: `Another item with code "${cleanCode}" already exists.` });
@@ -7396,7 +7602,7 @@ export async function updateItemMaster(req, res, next) {
         }
         if (cleanName) {
           const dupName = await prisma.$queryRawUnsafe(
-            `SELECT id FROM item_masters WHERE id != '${safeId}' AND itemCode != '${safeId}' AND UPPER(itemName) = '${cleanName.toUpperCase().replace(/'/g, "''")}' ${tenantFilter}`
+            `SELECT id FROM item_masters WHERE id != '${escapeSql(existing.id)}' AND UPPER(itemName) = '${escapeSql(cleanName.toUpperCase())}' ${companyWhere}`
           );
           if (Array.isArray(dupName) && dupName.length > 0) {
             return res.status(409).json({ success: false, message: `Another item with name "${cleanName}" already exists.` });
@@ -7404,7 +7610,7 @@ export async function updateItemMaster(req, res, next) {
         }
         if (cleanBarcode) {
           const dupBarcode = await prisma.$queryRawUnsafe(
-            `SELECT id FROM item_masters WHERE id != '${safeId}' AND itemCode != '${safeId}' AND UPPER(supplierBarcode) = '${cleanBarcode.toUpperCase().replace(/'/g, "''")}' ${tenantFilter}`
+            `SELECT id FROM item_masters WHERE id != '${escapeSql(existing.id)}' AND UPPER(supplierBarcode) = '${escapeSql(cleanBarcode.toUpperCase())}' ${companyWhere}`
           );
           if (Array.isArray(dupBarcode) && dupBarcode.length > 0) {
             return res.status(409).json({ success: false, message: `Another item with barcode "${cleanBarcode}" already exists.` });
@@ -7416,6 +7622,7 @@ export async function updateItemMaster(req, res, next) {
     const updated = {
       ...existing,
       ...req.body,
+      companyId: ownerCompanyId,
       itemCode: cleanCode,
       itemName: cleanName,
       supplierBarcode: cleanBarcode,
@@ -7431,28 +7638,28 @@ export async function updateItemMaster(req, res, next) {
       try {
         await prisma.$executeRawUnsafe(`
           UPDATE item_masters
-          SET itemName = '${(updated.itemName || '').replace(/'/g, "''")}',
-              supplierBarcode = '${(updated.supplierBarcode || '').replace(/'/g, "''")}',
-              description = '${(updated.description || '').replace(/'/g, "''")}',
-              assetGroupId = '${(updated.assetGroupId || '').replace(/'/g, "''")}',
-              assetGroupName = '${(updated.assetGroupName || '').replace(/'/g, "''")}',
-              assetSubGroupId = '${(updated.assetSubGroupId || '').replace(/'/g, "''")}',
-              assetSubGroupName = '${(updated.assetSubGroupName || '').replace(/'/g, "''")}',
-              categoryId = '${(updated.categoryId || '').replace(/'/g, "''")}',
-              categoryName = '${(updated.categoryName || '').replace(/'/g, "''")}',
-              subCategoryId = '${(updated.subCategoryId || '').replace(/'/g, "''")}',
-              subCategoryName = '${(updated.subCategoryName || '').replace(/'/g, "''")}',
-              manufacturerId = '${(updated.manufacturerId || '').replace(/'/g, "''")}',
-              manufacturerName = '${(updated.manufacturerName || '').replace(/'/g, "''")}',
-              brandId = '${(updated.brandId || '').replace(/'/g, "''")}',
-              brandName = '${(updated.brandName || '').replace(/'/g, "''")}',
-              model = '${(updated.model || '').replace(/'/g, "''")}',
-              uom = '${(updated.uom || 'Each').replace(/'/g, "''")}',
-              specifications = '${(updated.specifications || '').replace(/'/g, "''")}',
-              imageUrl = '${(updated.imageUrl || '').replace(/'/g, "''")}',
+          SET itemName = '${escapeSql(updated.itemName || '')}',
+              supplierBarcode = '${escapeSql(updated.supplierBarcode || '')}',
+              description = '${escapeSql(updated.description || '')}',
+              assetGroupId = '${escapeSql(updated.assetGroupId || '')}',
+              assetGroupName = '${escapeSql(updated.assetGroupName || '')}',
+              assetSubGroupId = '${escapeSql(updated.assetSubGroupId || '')}',
+              assetSubGroupName = '${escapeSql(updated.assetSubGroupName || '')}',
+              categoryId = '${escapeSql(updated.categoryId || '')}',
+              categoryName = '${escapeSql(updated.categoryName || '')}',
+              subCategoryId = '${escapeSql(updated.subCategoryId || '')}',
+              subCategoryName = '${escapeSql(updated.subCategoryName || '')}',
+              manufacturerId = '${escapeSql(updated.manufacturerId || '')}',
+              manufacturerName = '${escapeSql(updated.manufacturerName || '')}',
+              brandId = '${escapeSql(updated.brandId || '')}',
+              brandName = '${escapeSql(updated.brandName || '')}',
+              model = '${escapeSql(updated.model || '')}',
+              uom = '${escapeSql(updated.uom || 'Each')}',
+              specifications = '${escapeSql(updated.specifications || '')}',
+              imageUrl = '${escapeSql(updated.imageUrl || '')}',
               active = ${updated.active ? 1 : 0},
               updatedAt = CURRENT_TIMESTAMP
-          WHERE id = '${existing.id.replace(/'/g, "''")}' OR itemCode = '${existing.itemCode.replace(/'/g, "''")}'
+          WHERE id = '${escapeSql(existing.id)}' ${companyWhere}
         `);
       } catch (dbErr) {
         console.warn('DB update item_masters skipped:', dbErr.message);
@@ -7468,29 +7675,34 @@ export async function deleteItemMaster(req, res, next) {
   try {
     const { id } = req.params;
     const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
-    if (tenantCompanyId && isDbConnected()) {
-      const rows = await prisma.$queryRawUnsafe(`SELECT companyId FROM item_masters WHERE id = '${id.replace(/'/g, "''")}' OR itemCode = '${id.replace(/'/g, "''")}'`).catch(() => []);
-      if (rows && rows.length > 0) {
-        if (rows[0].companyId && rows[0].companyId !== tenantCompanyId) {
-          return res.status(403).json({ success: false, message: 'Access denied: record belongs to another company.' });
+    let dbItem = null;
+    if (isDbConnected()) {
+      try {
+        const rows = await prisma.$queryRawUnsafe(`
+          SELECT TOP 1 * FROM item_masters
+          WHERE ${sqlLookupIdOrCode(id, tenantCompanyId, 'itemCode')}
+          ORDER BY CASE WHEN id = '${escapeSql(id)}' THEN 0 ELSE 1 END
+        `);
+        if (rows && rows.length > 0) {
+          dbItem = rows[0];
+          if (tenantCompanyId && dbItem.companyId && dbItem.companyId !== tenantCompanyId) {
+            return res.status(403).json({ success: false, message: 'Access denied: record belongs to another company.' });
+          }
         }
-      }
+      } catch (_) {}
     }
     const action = req.query.action;
     const force = req.query.force === 'true' || action === 'force_delete';
     const deactivateOnly = action === 'deactivate';
 
-    let item = inMemoryItemMasters.find(i => i.id === id || i.itemCode === id);
+    let item = inMemoryItemMasters.find(i =>
+      i.id === id || (i.itemCode === id && (!tenantCompanyId || i.companyId === tenantCompanyId || !i.companyId))
+    );
     if (!item) {
       inMemoryItemMasters = readItemMastersFromFile();
-      item = inMemoryItemMasters.find(i => i.id === id || i.itemCode === id);
-    }
-    let dbItem = null;
-    if (isDbConnected()) {
-      try {
-        const rows = await prisma.$queryRawUnsafe(`SELECT TOP 1 * FROM item_masters WHERE id = '${id.replace(/'/g, "''")}' OR itemCode = '${id.replace(/'/g, "''")}'`);
-        if (rows && rows.length > 0) dbItem = rows[0];
-      } catch (_) {}
+      item = inMemoryItemMasters.find(i =>
+        i.id === id || (i.itemCode === id && (!tenantCompanyId || i.companyId === tenantCompanyId || !i.companyId))
+      );
     }
 
     if (!item && !dbItem) {
@@ -7498,18 +7710,22 @@ export async function deleteItemMaster(req, res, next) {
     }
 
     const targetId = dbItem?.id || item?.id || id;
+    const ownerCompanyId = dbItem?.companyId || item?.companyId || tenantCompanyId || null;
+    const companyWhere = sqlCompanyClause(ownerCompanyId);
     const targetCode = (dbItem?.itemCode || item?.itemCode || id).trim();
     const targetName = (dbItem?.itemName || item?.itemName || '').trim();
 
-    // Check if any assets reference this item
+    // Check if any assets reference this item within the owner company
     let assetsCount = 0;
     if (isDbConnected()) {
       try {
+        const matchParts = [`modelId = '${escapeSql(targetId)}'`];
+        if (targetCode) matchParts.push(`modelId = '${escapeSql(targetCode)}'`);
+        if (targetName) matchParts.push(`description LIKE '%${escapeSql(targetName)}%'`);
         const assetRows = await prisma.$queryRawUnsafe(`
-          SELECT COUNT(*) as cnt FROM assets 
-          WHERE modelId = '${targetId.replace(/'/g, "''")}' 
-             OR modelId = '${targetCode.replace(/'/g, "''")}'
-             OR (${targetName ? `description LIKE '%${targetName.replace(/'/g, "''")}%'` : '1=0'})
+          SELECT COUNT(*) as cnt FROM assets
+          WHERE (${matchParts.join(' OR ')})
+          ${companyWhere}
         `);
         assetsCount = Number(assetRows?.[0]?.cnt || 0);
       } catch (e) {
@@ -7537,9 +7753,9 @@ export async function deleteItemMaster(req, res, next) {
       if (isDbConnected()) {
         try {
           await prisma.$executeRawUnsafe(`
-            UPDATE item_masters 
+            UPDATE item_masters
             SET active = 0, status = 'Inactive', updatedAt = CURRENT_TIMESTAMP
-            WHERE id = '${targetId.replace(/'/g, "''")}' OR itemCode = '${targetCode.replace(/'/g, "''")}'
+            WHERE id = '${escapeSql(targetId)}' ${companyWhere}
           `);
         } catch (_) {}
       }
@@ -7549,24 +7765,20 @@ export async function deleteItemMaster(req, res, next) {
     if (force && isDbConnected()) {
       try {
         await prisma.$executeRawUnsafe(`
-          UPDATE assets SET modelId = NULL 
-          WHERE modelId = '${targetId.replace(/'/g, "''")}' OR modelId = '${targetCode.replace(/'/g, "''")}'
+          UPDATE assets SET modelId = NULL
+          WHERE (modelId = '${escapeSql(targetId)}' ${targetCode ? `OR modelId = '${escapeSql(targetCode)}'` : ''})
+          ${companyWhere}
         `);
       } catch (_) {}
     }
 
-    inMemoryItemMasters = inMemoryItemMasters.filter(i => 
-      i.id !== id && 
-      i.id !== targetId && 
-      i.itemCode !== id && 
-      (!targetCode || i.itemCode !== targetCode)
-    );
+    inMemoryItemMasters = inMemoryItemMasters.filter(i => !(i.id === targetId && matchesCompany(i, ownerCompanyId)));
 
     await ensureItemMastersTable();
     if (isDbConnected()) {
       try {
         await prisma.$executeRawUnsafe(`
-          DELETE FROM item_masters WHERE id = '${targetId.replace(/'/g, "''")}' OR itemCode = '${targetCode.replace(/'/g, "''")}'
+          DELETE FROM item_masters WHERE id = '${escapeSql(targetId)}' ${companyWhere}
         `);
       } catch (dbErr) {
         console.warn('DB delete item_masters skipped:', dbErr.message);
@@ -7694,19 +7906,28 @@ export async function updateUom(req, res, next) {
       return res.status(403).json({ success: false, message: 'Access denied: record belongs to another company.' });
     }
 
-    if (isDbConnected() && targetCompanyId) {
+    let dbUom = null;
+    if (isDbConnected()) {
       try {
         const rows = await prisma.$queryRawUnsafe(`
-          SELECT id, companyId FROM units_of_measure 
-          WHERE id = '${id.replace(/'/g, "''")}' OR code = '${id.replace(/'/g, "''")}'
+          SELECT TOP 1 id, companyId FROM units_of_measure
+          WHERE ${sqlLookupIdOrCode(id, targetCompanyId)}
+          ORDER BY CASE WHEN id = '${escapeSql(id)}' THEN 0 ELSE 1 END
         `);
-        if (Array.isArray(rows) && rows[0]?.companyId && rows[0].companyId !== targetCompanyId) {
-          return res.status(403).json({ success: false, message: 'Access denied: record belongs to another company.' });
+        if (Array.isArray(rows) && rows[0]) {
+          dbUom = rows[0];
+          if (targetCompanyId && dbUom.companyId && dbUom.companyId !== targetCompanyId) {
+            return res.status(403).json({ success: false, message: 'Access denied: record belongs to another company.' });
+          }
         }
       } catch (_) {}
     }
 
     if (idx === -1) return res.status(404).json({ success: false, message: 'UOM not found' });
+
+    const targetId = dbUom?.id || inMemoryUoms[idx].id;
+    const ownerCompanyId = dbUom?.companyId || inMemoryUoms[idx].companyId || targetCompanyId || null;
+    const companyWhere = sqlCompanyClause(ownerCompanyId);
 
     const cleanCode = code ? code.trim().toUpperCase() : inMemoryUoms[idx].code;
     const cleanName = name ? name.trim() : inMemoryUoms[idx].name;
@@ -7715,9 +7936,9 @@ export async function updateUom(req, res, next) {
     const cleanDesc = description !== undefined ? description.trim() : inMemoryUoms[idx].description;
     const isAct = active !== undefined ? Boolean(active) : inMemoryUoms[idx].active;
 
-    const tenantUoms = targetCompanyId ? inMemoryUoms.filter(u => u.companyId === targetCompanyId) : inMemoryUoms;
-    const dup = tenantUoms.find(u => (u.id !== id && u.code !== id) && (
-      (cleanCode && u.code && u.code.toUpperCase() === cleanCode) || 
+    const tenantUoms = ownerCompanyId ? inMemoryUoms.filter(u => u.companyId === ownerCompanyId) : inMemoryUoms;
+    const dup = tenantUoms.find(u => u.id !== targetId && (
+      (cleanCode && u.code && u.code.toUpperCase() === cleanCode) ||
       (cleanName && u.name && u.name.toLowerCase() === cleanName.toLowerCase())
     ));
     if (dup) {
@@ -7726,11 +7947,10 @@ export async function updateUom(req, res, next) {
     if (isDbConnected() && (cleanCode || cleanName)) {
       try {
         const whereParts = [];
-        if (cleanCode) whereParts.push(`UPPER(code) = '${cleanCode.replace(/'/g, "''")}'`);
-        if (cleanName) whereParts.push(`UPPER(name) = '${cleanName.toUpperCase().replace(/'/g, "''")}'`);
-        const companyWhere = targetCompanyId ? `AND (companyId = '${targetCompanyId}' OR companyId IS NULL)` : '';
+        if (cleanCode) whereParts.push(`UPPER(code) = '${escapeSql(cleanCode)}'`);
+        if (cleanName) whereParts.push(`UPPER(name) = '${escapeSql(cleanName.toUpperCase())}'`);
         const existing = await prisma.$queryRawUnsafe(
-          `SELECT id FROM units_of_measure WHERE id != '${id.replace(/'/g, "''")}' AND code != '${id.replace(/'/g, "''")}' AND (${whereParts.join(' OR ')}) ${companyWhere}`
+          `SELECT id FROM units_of_measure WHERE id != '${escapeSql(targetId)}' AND (${whereParts.join(' OR ')}) ${companyWhere}`
         );
         if (Array.isArray(existing) && existing.length > 0) {
           return res.status(409).json({ success: false, message: `Duplicate Error: UOM with code "${cleanCode || ''}" or name "${cleanName || ''}" already exists.` });
@@ -7740,7 +7960,7 @@ export async function updateUom(req, res, next) {
 
     inMemoryUoms[idx] = {
       ...inMemoryUoms[idx],
-      companyId: targetCompanyId || inMemoryUoms[idx].companyId,
+      companyId: ownerCompanyId,
       code: cleanCode,
       name: cleanName,
       symbol: cleanSymbol,
@@ -7756,14 +7976,14 @@ export async function updateUom(req, res, next) {
       try {
         await prisma.$executeRawUnsafe(`
           UPDATE units_of_measure
-          SET code = '${cleanCode.replace(/'/g, "''")}',
-              name = '${cleanName.replace(/'/g, "''")}',
-              symbol = '${(cleanSymbol || '').replace(/'/g, "''")}',
-              category = '${(cleanCategory || '').replace(/'/g, "''")}',
-              description = '${(cleanDesc || '').replace(/'/g, "''")}',
+          SET code = '${escapeSql(cleanCode)}',
+              name = '${escapeSql(cleanName)}',
+              symbol = '${escapeSql(cleanSymbol || '')}',
+              category = '${escapeSql(cleanCategory || '')}',
+              description = '${escapeSql(cleanDesc || '')}',
               active = ${isAct ? 1 : 0},
               updatedAt = CURRENT_TIMESTAMP
-          WHERE id = '${id.replace(/'/g, "''")}' OR code = '${id.replace(/'/g, "''")}'
+          WHERE id = '${escapeSql(targetId)}' ${companyWhere}
         `);
       } catch (dbErr) {
         console.warn('DB update units_of_measure skipped:', dbErr.message);
@@ -7779,33 +7999,40 @@ export async function deleteUom(req, res, next) {
   try {
     const { id } = req.params;
     const targetCompanyId = req.tenantCompanyId || req.user?.companyId || null;
-    const idx = inMemoryUoms.findIndex(u => u.id === id || u.code === id);
+    const uom = inMemoryUoms.find(u =>
+      u.id === id || (u.code === id && (!targetCompanyId || u.companyId === targetCompanyId || !u.companyId))
+    );
 
     // Tenant check
-    if (idx !== -1 && targetCompanyId && inMemoryUoms[idx].companyId && inMemoryUoms[idx].companyId !== targetCompanyId) {
+    if (uom && targetCompanyId && uom.companyId && uom.companyId !== targetCompanyId) {
       return res.status(403).json({ success: false, message: 'Access denied: record belongs to another company.' });
     }
 
-    if (isDbConnected() && targetCompanyId) {
+    let dbUomId = uom?.id || id;
+    if (isDbConnected()) {
       try {
         const rows = await prisma.$queryRawUnsafe(`
-          SELECT id, companyId FROM units_of_measure 
-          WHERE id = '${id.replace(/'/g, "''")}' OR code = '${id.replace(/'/g, "''")}'
+          SELECT TOP 1 id, companyId FROM units_of_measure
+          WHERE ${sqlLookupIdOrCode(id, targetCompanyId)}
+          ORDER BY CASE WHEN id = '${escapeSql(id)}' THEN 0 ELSE 1 END
         `);
-        if (Array.isArray(rows) && rows[0]?.companyId && rows[0].companyId !== targetCompanyId) {
-          return res.status(403).json({ success: false, message: 'Access denied: record belongs to another company.' });
+        if (Array.isArray(rows) && rows[0]) {
+          if (targetCompanyId && rows[0].companyId && rows[0].companyId !== targetCompanyId) {
+            return res.status(403).json({ success: false, message: 'Access denied: record belongs to another company.' });
+          }
+          dbUomId = rows[0].id;
         }
       } catch (_) {}
     }
 
-    console.log('🗑️ [Backend UOM Deleted]:', id);
-    inMemoryUoms = inMemoryUoms.filter(u => u.id !== id && u.code !== id);
+    console.log('🗑️ [Backend UOM Deleted]:', dbUomId);
+    inMemoryUoms = inMemoryUoms.filter(u => !(u.id === dbUomId && matchesCompany(u, targetCompanyId)));
 
     await ensureUomsTable();
     if (isDbConnected()) {
       try {
-        const companyWhere = targetCompanyId ? `AND (companyId = '${targetCompanyId}' OR companyId IS NULL)` : '';
-        await prisma.$executeRawUnsafe(`DELETE FROM units_of_measure WHERE (id = '${id.replace(/'/g, "''")}' OR code = '${id.replace(/'/g, "''")}') ${companyWhere}`);
+        const companyWhere = targetCompanyId ? `AND (companyId = '${escapeSql(targetCompanyId)}' OR companyId IS NULL)` : '';
+        await prisma.$executeRawUnsafe(`DELETE FROM units_of_measure WHERE id = '${escapeSql(dbUomId)}' ${companyWhere}`);
       } catch (dbErr) {
         console.warn('DB delete units_of_measure skipped:', dbErr.message);
       }
@@ -7926,8 +8153,11 @@ export async function updateDisposalStatus(req, res, next) {
 
     if (idx === -1 && isDbConnected()) {
       try {
-        const safeId = (id || '').replace(/'/g, "''");
-        const rows = await prisma.$queryRawUnsafe(`SELECT * FROM disposal_statuses WHERE id = '${safeId}' OR code = '${safeId}'`);
+        const rows = await prisma.$queryRawUnsafe(`
+          SELECT TOP 1 * FROM disposal_statuses
+          WHERE ${sqlLookupIdOrCode(id, targetCompanyId)}
+          ORDER BY CASE WHEN id = '${escapeSql(id)}' THEN 0 ELSE 1 END
+        `);
         if (Array.isArray(rows) && rows[0]) {
           if (targetCompanyId && rows[0].companyId && rows[0].companyId !== targetCompanyId) {
             return res.status(403).json({ success: false, message: 'Access denied: record belongs to another company.' });
@@ -7946,14 +8176,17 @@ export async function updateDisposalStatus(req, res, next) {
       } catch (_) {}
     }
     const existing = idx !== -1 ? inMemoryDisposalStatuses[idx] : null;
+    const targetId = existing?.id || id;
+    const ownerCompanyId = existing?.companyId || targetCompanyId || null;
+    const companyWhere = sqlCompanyClause(ownerCompanyId);
 
     const cleanCode = code ? code.trim().toUpperCase() : (existing?.code || '');
     const cleanName = name ? name.trim() : (existing?.name || '');
     const cleanDesc = description !== undefined ? description.trim() : (existing?.description || '');
     const cleanActive = active !== undefined ? (active ? 1 : 0) : (existing?.active !== false ? 1 : 0);
 
-    const tenantStatuses = targetCompanyId ? inMemoryDisposalStatuses.filter(s => s.companyId === targetCompanyId) : inMemoryDisposalStatuses;
-    if (tenantStatuses.some(s => s.id !== id && s.code !== id && (
+    const tenantStatuses = ownerCompanyId ? inMemoryDisposalStatuses.filter(s => s.companyId === ownerCompanyId) : inMemoryDisposalStatuses;
+    if (tenantStatuses.some(s => s.id !== targetId && (
       (cleanCode && s.code.toLowerCase() === cleanCode.toLowerCase()) ||
       (cleanName && s.name.toLowerCase() === cleanName.toLowerCase())
     ))) {
@@ -7964,25 +8197,25 @@ export async function updateDisposalStatus(req, res, next) {
     if (isDbConnected()) {
       try {
         const whereParts = [];
-        if (cleanCode) whereParts.push(`UPPER(code) = '${cleanCode.replace(/'/g, "''")}'`);
-        if (cleanName) whereParts.push(`UPPER(name) = '${cleanName.toUpperCase().replace(/'/g, "''")}'`);
-        const safeId = (id || '').replace(/'/g, "''");
-        const companyWhere = targetCompanyId ? `AND (companyId = '${targetCompanyId}' OR companyId IS NULL)` : '';
-        const dbEx = await prisma.$queryRawUnsafe(
-          `SELECT id FROM disposal_statuses WHERE id != '${safeId}' AND code != '${safeId}' AND (${whereParts.join(' OR ')}) ${companyWhere}`
-        );
-        if (Array.isArray(dbEx) && dbEx.length > 0) {
-          return res.status(409).json({ success: false, message: `Another Disposal status with this code or name already exists.` });
+        if (cleanCode) whereParts.push(`UPPER(code) = '${escapeSql(cleanCode)}'`);
+        if (cleanName) whereParts.push(`UPPER(name) = '${escapeSql(cleanName.toUpperCase())}'`);
+        if (whereParts.length > 0) {
+          const dbEx = await prisma.$queryRawUnsafe(
+            `SELECT id FROM disposal_statuses WHERE id != '${escapeSql(targetId)}' AND (${whereParts.join(' OR ')}) ${companyWhere}`
+          );
+          if (Array.isArray(dbEx) && dbEx.length > 0) {
+            return res.status(409).json({ success: false, message: `Another Disposal status with this code or name already exists.` });
+          }
         }
 
         await prisma.$executeRawUnsafe(`
           UPDATE disposal_statuses
-          SET code = '${cleanCode.replace(/'/g, "''")}',
-              name = '${cleanName.replace(/'/g, "''")}',
-              description = '${cleanDesc.replace(/'/g, "''")}',
+          SET code = '${escapeSql(cleanCode)}',
+              name = '${escapeSql(cleanName)}',
+              description = '${escapeSql(cleanDesc)}',
               active = ${cleanActive},
               updatedAt = CURRENT_TIMESTAMP
-          WHERE id = '${safeId}' OR code = '${safeId}'
+          WHERE id = '${escapeSql(targetId)}' ${companyWhere}
         `);
       } catch (err) {
         console.warn('DB update disposal_statuses skipped:', err.message);
@@ -8021,29 +8254,37 @@ export async function deleteDisposalStatus(req, res, next) {
     const { id } = req.params;
     const targetCompanyId = req.tenantCompanyId || req.user?.companyId || null;
     await ensureDisposalStatusesTable();
-    const item = inMemoryDisposalStatuses.find(s => s.id === id || s.code === id);
+    const item = inMemoryDisposalStatuses.find(s =>
+      s.id === id || (s.code === id && (!targetCompanyId || s.companyId === targetCompanyId || !s.companyId))
+    );
     if (item && targetCompanyId && item.companyId && item.companyId !== targetCompanyId) {
       return res.status(403).json({ success: false, message: 'Access denied: record belongs to another company.' });
     }
 
+    let targetId = item?.id || id;
     if (isDbConnected()) {
       try {
-        const safeId = (id || '').replace(/'/g, "''");
-        if (targetCompanyId) {
-          const rows = await prisma.$queryRawUnsafe(`SELECT id, companyId FROM disposal_statuses WHERE id = '${safeId}' OR code = '${safeId}'`);
-          if (Array.isArray(rows) && rows[0]?.companyId && rows[0].companyId !== targetCompanyId) {
+        const rows = await prisma.$queryRawUnsafe(`
+          SELECT TOP 1 id, companyId FROM disposal_statuses
+          WHERE ${sqlLookupIdOrCode(id, targetCompanyId)}
+          ORDER BY CASE WHEN id = '${escapeSql(id)}' THEN 0 ELSE 1 END
+        `);
+        if (Array.isArray(rows) && rows[0]) {
+          if (targetCompanyId && rows[0].companyId && rows[0].companyId !== targetCompanyId) {
             return res.status(403).json({ success: false, message: 'Access denied: record belongs to another company.' });
           }
+          targetId = rows[0].id;
         }
+        const companyWhere = targetCompanyId ? `AND (companyId = '${escapeSql(targetCompanyId)}' OR companyId IS NULL)` : '';
         await prisma.$executeRawUnsafe(`
           DELETE FROM disposal_statuses
-          WHERE id = '${safeId}' OR code = '${safeId}'
+          WHERE id = '${escapeSql(targetId)}' ${companyWhere}
         `);
       } catch (dbErr) {
         console.warn('DB delete disposal_statuses skipped:', dbErr.message);
       }
     }
-    inMemoryDisposalStatuses = inMemoryDisposalStatuses.filter(s => s.id !== id && s.code !== id);
+    inMemoryDisposalStatuses = inMemoryDisposalStatuses.filter(s => !(s.id === targetId && matchesCompany(s, targetCompanyId)));
     writeDisposalStatusesToFile(inMemoryDisposalStatuses);
     res.json({ success: true, message: 'Disposal status deleted successfully' });
   } catch (err) { next(err); }
@@ -8233,7 +8474,9 @@ export async function updateBrand(req, res, next) {
     if (isDbConnected()) {
       try {
         const rows = await prisma.$queryRawUnsafe(`
-          SELECT TOP 1 * FROM brands WHERE id = '${id.replace(/'/g, "''")}' OR code = '${id.replace(/'/g, "''")}'
+          SELECT TOP 1 * FROM brands
+          WHERE ${sqlLookupIdOrCode(id, tenantCompanyId)}
+          ORDER BY CASE WHEN id = '${escapeSql(id)}' THEN 0 ELSE 1 END
         `);
         if (Array.isArray(rows) && rows.length > 0) {
           dbBrand = rows[0];
@@ -8249,23 +8492,25 @@ export async function updateBrand(req, res, next) {
       } catch (_) {}
     }
 
-    let idx = inMemoryBrands.findIndex(b => b.id === id || b.code === id);
+    let idx = inMemoryBrands.findIndex(b =>
+      b.id === id || (b.code === id && (!tenantCompanyId || b.companyId === tenantCompanyId || !b.companyId))
+    );
     if (!dbBrand && idx === -1) {
       return res.status(404).json({ success: false, message: 'Brand not found' });
     }
 
     const existing = dbBrand || inMemoryBrands[idx];
+    const ownerCompanyId = existing.companyId || tenantCompanyId || null;
+    const companyWhere = sqlCompanyClause(ownerCompanyId);
     const { code, name, manufacturerId, manufacturerName, description, active, status } = req.body;
     const cleanCode = code ? code.trim().toUpperCase() : existing.code;
     const cleanName = name ? name.trim() : existing.name;
 
     if (isDbConnected()) {
       try {
-        const tenantFilter = tenantCompanyId ? `AND (companyId = '${tenantCompanyId.replace(/'/g, "''")}' OR companyId IS NULL)` : '';
-        const strictCodeFilter = tenantCompanyId ? `AND companyId = '${tenantCompanyId.replace(/'/g, "''")}'` : '';
         if (cleanCode) {
           const dupCode = await prisma.$queryRawUnsafe(`
-            SELECT TOP 1 id FROM brands WHERE id != '${existing.id.replace(/'/g, "''")}' AND UPPER(code) = '${cleanCode.replace(/'/g, "''")}' ${strictCodeFilter}
+            SELECT TOP 1 id FROM brands WHERE id != '${escapeSql(existing.id)}' AND UPPER(code) = '${escapeSql(cleanCode)}' ${companyWhere}
           `);
           if (Array.isArray(dupCode) && dupCode.length > 0) {
             return res.status(409).json({ success: false, message: `Brand with code "${cleanCode}" already exists.` });
@@ -8273,7 +8518,7 @@ export async function updateBrand(req, res, next) {
         }
         if (cleanName) {
           const dupName = await prisma.$queryRawUnsafe(`
-            SELECT TOP 1 id FROM brands WHERE id != '${existing.id.replace(/'/g, "''")}' AND UPPER(name) = '${cleanName.toUpperCase().replace(/'/g, "''")}' ${tenantFilter}
+            SELECT TOP 1 id FROM brands WHERE id != '${escapeSql(existing.id)}' AND UPPER(name) = '${escapeSql(cleanName.toUpperCase())}' ${companyWhere}
           `);
           if (Array.isArray(dupName) && dupName.length > 0) {
             return res.status(409).json({ success: false, message: `Another brand with name "${cleanName}" already exists.` });
@@ -8284,16 +8529,19 @@ export async function updateBrand(req, res, next) {
       }
     }
 
-    // Resolve manufacturer
+    // Resolve manufacturer within owner company
     let targetMfrId = manufacturerId !== undefined ? (manufacturerId || '').trim() : (existing.manufacturerId || '').trim();
     let targetMfrName = manufacturerName !== undefined ? (manufacturerName || '').trim() : (existing.manufacturerName || '').trim();
     let mfrObj = null;
 
     if (isDbConnected() && (targetMfrId || targetMfrName)) {
       try {
+        const mfrParts = [];
+        if (targetMfrId) mfrParts.push(`id = '${escapeSql(targetMfrId)}'`);
+        if (targetMfrName) mfrParts.push(`UPPER(name) = '${escapeSql(targetMfrName.toUpperCase())}'`);
         const mfrRows = await prisma.$queryRawUnsafe(`
           SELECT TOP 1 id, name, active FROM manufacturers
-          WHERE id = '${targetMfrId.replace(/'/g, "''")}' OR UPPER(name) = '${targetMfrName.toUpperCase().replace(/'/g, "''")}'
+          WHERE (${mfrParts.join(' OR ')}) ${companyWhere}
         `);
         if (Array.isArray(mfrRows) && mfrRows.length > 0) {
           mfrObj = mfrRows[0];
@@ -8379,7 +8627,9 @@ export async function deleteBrand(req, res, next) {
     if (isDbConnected()) {
       try {
         const rows = await prisma.$queryRawUnsafe(`
-          SELECT TOP 1 * FROM brands WHERE id = '${id.replace(/'/g, "''")}' OR code = '${id.replace(/'/g, "''")}'
+          SELECT TOP 1 * FROM brands
+          WHERE ${sqlLookupIdOrCode(id, tenantCompanyId)}
+          ORDER BY CASE WHEN id = '${escapeSql(id)}' THEN 0 ELSE 1 END
         `);
         if (Array.isArray(rows) && rows.length > 0) {
           dbBrand = rows[0];
@@ -8395,21 +8645,29 @@ export async function deleteBrand(req, res, next) {
       } catch (_) {}
     }
 
-    let brand = inMemoryBrands.find(b => b.id === id || b.code === id);
+    let brand = inMemoryBrands.find(b =>
+      b.id === id || (b.code === id && (!tenantCompanyId || b.companyId === tenantCompanyId || !b.companyId))
+    );
     if (!brand && !dbBrand) return res.status(404).json({ success: false, message: 'Brand not found' });
 
     const targetId = dbBrand?.id || brand?.id || id;
-    const targetCode = dbBrand?.code || brand?.code;
-    const targetName = dbBrand?.name || brand?.name;
+    const ownerCompanyId = dbBrand?.companyId || brand?.companyId || tenantCompanyId || null;
+    const companyWhere = sqlCompanyClause(ownerCompanyId);
+    const targetCode = dbBrand?.code || brand?.code || '';
+    const targetName = dbBrand?.name || brand?.name || '';
 
-    // Check dependencies: assets, item_masters
+    // Check dependencies strictly within the owner company: assets, item_masters
     let assetsCount = 0;
     let itemsCount = 0;
     if (isDbConnected()) {
       try {
+        const assetParts = [`brandId = '${escapeSql(targetId)}'`];
+        if (targetCode) assetParts.push(`brandId = '${escapeSql(targetCode)}'`);
+        const itemParts = [`brandId = '${escapeSql(targetId)}'`];
+        if (targetName) itemParts.push(`brandName = '${escapeSql(targetName)}'`);
         const [aRows, iRows] = await Promise.all([
-          prisma.$queryRawUnsafe(`SELECT COUNT(*) as cnt FROM assets WHERE brandId = '${targetId.replace(/'/g, "''")}' OR brandId = '${(targetCode || '').replace(/'/g, "''")}'`).catch(() => []),
-          prisma.$queryRawUnsafe(`SELECT COUNT(*) as cnt FROM item_masters WHERE brandId = '${targetId.replace(/'/g, "''")}' OR brandName = '${(targetName || '').replace(/'/g, "''")}'`).catch(() => [])
+          prisma.$queryRawUnsafe(`SELECT COUNT(*) as cnt FROM assets WHERE (${assetParts.join(' OR ')}) ${companyWhere}`).catch(() => []),
+          prisma.$queryRawUnsafe(`SELECT COUNT(*) as cnt FROM item_masters WHERE (${itemParts.join(' OR ')}) ${companyWhere}`).catch(() => [])
         ]);
         assetsCount = Number(aRows?.[0]?.cnt || 0);
         itemsCount = Number(iRows?.[0]?.cnt || 0);
@@ -8438,20 +8696,20 @@ export async function deleteBrand(req, res, next) {
         writeBrandsToFile(inMemoryBrands);
       }
       if (isDbConnected() && dbBrand) {
-        await prisma.$executeRawUnsafe(`UPDATE brands SET active = 0, updatedAt = CURRENT_TIMESTAMP WHERE id = '${targetId.replace(/'/g, "''")}'`).catch(() => null);
+        await prisma.$executeRawUnsafe(`UPDATE brands SET active = 0, updatedAt = CURRENT_TIMESTAMP WHERE id = '${escapeSql(targetId)}' ${companyWhere}`).catch(() => null);
       }
       return res.json({ success: true, deactivated: true, message: `Brand deactivated successfully (${totalLinked} linked records preserved).` });
     }
 
-    inMemoryBrands = inMemoryBrands.filter(b => b.id !== targetId && b.id !== id && (!targetCode || b.code !== targetCode));
+    inMemoryBrands = inMemoryBrands.filter(b => !(b.id === targetId && matchesCompany(b, ownerCompanyId)));
     writeBrandsToFile(inMemoryBrands);
 
     if (isDbConnected()) {
       try {
         if (force) {
-          await prisma.$executeRawUnsafe(`UPDATE assets SET brandId = NULL WHERE brandId = '${targetId.replace(/'/g, "''")}'`).catch(() => null);
+          await prisma.$executeRawUnsafe(`UPDATE assets SET brandId = NULL WHERE brandId = '${escapeSql(targetId)}' ${companyWhere}`).catch(() => null);
         }
-        await prisma.$executeRawUnsafe(`DELETE FROM brands WHERE id = '${targetId.replace(/'/g, "''")}'`);
+        await prisma.$executeRawUnsafe(`DELETE FROM brands WHERE id = '${escapeSql(targetId)}' ${companyWhere}`);
       } catch (dbErr) {
         console.warn('DB delete brands skipped:', dbErr.message);
       }
@@ -8885,44 +9143,54 @@ export async function updateLocationLevel(req, res, next) {
     const { id } = req.params;
     await ensureLocationLevelTable(level);
     const allRecords = readLocationLevelsFromFile(level);
-    const idx = allRecords.findIndex(item => item.id === id || item.code === id);
+    const idx = allRecords.findIndex(item =>
+      item.id === id || (item.code === id && (!targetCompanyId || item.companyId === targetCompanyId || !item.companyId))
+    );
 
     // Tenant check
     if (idx !== -1 && targetCompanyId && allRecords[idx].companyId && allRecords[idx].companyId !== targetCompanyId) {
       return res.status(403).json({ success: false, message: 'Access denied: record belongs to another company.' });
     }
 
-    if (isDbConnected() && targetCompanyId) {
+    let dbRow = null;
+    if (isDbConnected()) {
       try {
         const rows = await prisma.$queryRawUnsafe(`
-          SELECT id, companyId FROM ${tableName}
-          WHERE id = '${id.replace(/'/g, "''")}' OR code = '${id.replace(/'/g, "''")}'
+          SELECT TOP 1 id, code, name, companyId FROM ${tableName}
+          WHERE ${sqlLookupIdOrCode(id, targetCompanyId)}
+          ORDER BY CASE WHEN id = '${escapeSql(id)}' THEN 0 ELSE 1 END
         `);
-        if (Array.isArray(rows) && rows[0]?.companyId && rows[0].companyId !== targetCompanyId) {
-          return res.status(403).json({ success: false, message: 'Access denied: record belongs to another company.' });
+        if (Array.isArray(rows) && rows[0]) {
+          dbRow = rows[0];
+          if (targetCompanyId && dbRow.companyId && dbRow.companyId !== targetCompanyId) {
+            return res.status(403).json({ success: false, message: 'Access denied: record belongs to another company.' });
+          }
         }
       } catch (_) {}
     }
 
-    const { code, name, description, status, active } = req.body;
-    const cleanCode = code ? code.trim().toUpperCase() : (allRecords[idx]?.code || '');
-    const cleanName = name ? name.trim() : (allRecords[idx]?.name || '');
+    const targetId = dbRow?.id || (idx !== -1 ? allRecords[idx].id : id);
+    const ownerCompanyId = dbRow?.companyId || (idx !== -1 ? allRecords[idx].companyId : null) || targetCompanyId || null;
+    const companyWhere = sqlCompanyClause(ownerCompanyId);
 
-    const tenantRecords = targetCompanyId ? allRecords.filter(r => r.companyId === targetCompanyId) : allRecords;
-    if (tenantRecords.some(item => item.id !== id && (item.code || '').toUpperCase() === cleanCode)) {
+    const { code, name, description, status, active } = req.body;
+    const cleanCode = code ? code.trim().toUpperCase() : (dbRow?.code || allRecords[idx]?.code || '');
+    const cleanName = name ? name.trim() : (dbRow?.name || allRecords[idx]?.name || '');
+
+    const tenantRecords = ownerCompanyId ? allRecords.filter(r => r.companyId === ownerCompanyId) : allRecords;
+    if (tenantRecords.some(item => item.id !== targetId && (item.code || '').toUpperCase() === cleanCode)) {
       return res.status(409).json({ success: false, message: `Location Code "${cleanCode}" already exists in Location Level ${level}. Duplicate codes are not allowed.` });
     }
-    if (cleanName && tenantRecords.some(item => item.id !== id && (item.name || '').toLowerCase() === cleanName.toLowerCase())) {
+    if (cleanName && tenantRecords.some(item => item.id !== targetId && (item.name || '').toLowerCase() === cleanName.toLowerCase())) {
       return res.status(409).json({ success: false, message: `Location Name "${cleanName}" already exists in Location Level ${level}. Duplicate names are not allowed.` });
     }
 
     if (isDbConnected()) {
       try {
-        const companyWhere = targetCompanyId ? `AND companyId = '${String(targetCompanyId).replace(/'/g, "''")}'` : '';
         const existing = await prisma.$queryRawUnsafe(`
           SELECT id, code, name FROM ${tableName}
-          WHERE (UPPER(code) = '${cleanCode.replace(/'/g, "''")}' OR UPPER(name) = '${cleanName.toUpperCase().replace(/'/g, "''")}') 
-            AND id != '${id.replace(/'/g, "''")}'
+          WHERE (UPPER(code) = '${escapeSql(cleanCode)}' OR UPPER(name) = '${escapeSql(cleanName.toUpperCase())}')
+            AND id != '${escapeSql(targetId)}'
             ${companyWhere}
         `);
         if (Array.isArray(existing) && existing.length > 0) {
@@ -8938,8 +9206,8 @@ export async function updateLocationLevel(req, res, next) {
     const isAct = active !== undefined ? Boolean(active) : (status !== undefined ? status === 'Active' : (allRecords[idx]?.active ?? true));
     const updated = {
       ...(allRecords[idx] || {}),
-      id,
-      companyId: targetCompanyId || allRecords[idx]?.companyId,
+      id: targetId,
+      companyId: ownerCompanyId,
       code: cleanCode,
       name: cleanName,
       description: description !== undefined ? description : (allRecords[idx]?.description || ''),
@@ -8953,13 +9221,13 @@ export async function updateLocationLevel(req, res, next) {
       try {
         await prisma.$executeRawUnsafe(`
           UPDATE ${tableName}
-          SET code = '${updated.code}',
-              name = '${updated.name.replace(/'/g, "''")}',
-              description = '${(updated.description || '').replace(/'/g, "''")}',
+          SET code = '${escapeSql(updated.code)}',
+              name = '${escapeSql(updated.name)}',
+              description = '${escapeSql(updated.description || '')}',
               status = '${updated.status}',
               active = ${isAct ? 1 : 0},
               updatedAt = CURRENT_TIMESTAMP
-          WHERE id = '${id.replace(/'/g, "''")}' OR code = '${cleanCode.replace(/'/g, "''")}'
+          WHERE id = '${escapeSql(targetId)}' ${companyWhere}
         `);
       } catch (dbErr) {
         console.warn(`DB update ${tableName} skipped:`, dbErr.message);
@@ -8984,21 +9252,28 @@ export async function deleteLocationLevel(req, res, next) {
     const { id } = req.params;
     await ensureLocationLevelTable(level);
     let allRecords = readLocationLevelsFromFile(level);
-    const item = allRecords.find(it => it.id === id || it.code === id);
+    const item = allRecords.find(it =>
+      it.id === id || (it.code === id && (!targetCompanyId || it.companyId === targetCompanyId || !it.companyId))
+    );
 
     // Tenant check
     if (item && targetCompanyId && item.companyId && item.companyId !== targetCompanyId) {
       return res.status(403).json({ success: false, message: 'Access denied: record belongs to another company.' });
     }
 
-    if (isDbConnected() && targetCompanyId) {
+    let dbRow = null;
+    if (isDbConnected()) {
       try {
         const rows = await prisma.$queryRawUnsafe(`
-          SELECT id, companyId FROM ${tableName}
-          WHERE id = '${id.replace(/'/g, "''")}' OR code = '${id.replace(/'/g, "''")}'
+          SELECT TOP 1 id, code, name, companyId FROM ${tableName}
+          WHERE ${sqlLookupIdOrCode(id, targetCompanyId)}
+          ORDER BY CASE WHEN id = '${escapeSql(id)}' THEN 0 ELSE 1 END
         `);
-        if (Array.isArray(rows) && rows[0]?.companyId && rows[0].companyId !== targetCompanyId) {
-          return res.status(403).json({ success: false, message: 'Access denied: record belongs to another company.' });
+        if (Array.isArray(rows) && rows[0]) {
+          if (targetCompanyId && rows[0].companyId && rows[0].companyId !== targetCompanyId) {
+            return res.status(403).json({ success: false, message: 'Access denied: record belongs to another company.' });
+          }
+          dbRow = rows[0];
         }
       } catch (_) {}
     }
@@ -9006,20 +9281,23 @@ export async function deleteLocationLevel(req, res, next) {
     const action = req.query.action || req.body?.action;
     const force = req.query.force === 'true' || action === 'force_delete';
     const deactivateOnly = req.body?.deactivateOnly || action === 'deactivate';
-    const itemCode = (item ? item.code : id).trim();
-    const itemName = (item ? item.name : '').trim();
+    const targetId = dbRow?.id || item?.id || id;
+    const ownerCompanyId = dbRow?.companyId || item?.companyId || targetCompanyId || null;
+    const itemCode = (dbRow?.code || item?.code || '').trim();
+    const itemName = (dbRow?.name || item?.name || '').trim();
 
-    // Check if any sites reference this level value in locationLevel1, locationLevel2, etc.
+    // Check if any sites reference this level value in locationLevel1, locationLevel2, etc. (within owner company)
     let sitesCount = 0;
     if (isDbConnected()) {
       try {
         const colName = `locationLevel${level}`;
-        const companyFilter = targetCompanyId ? `AND companyId = '${targetCompanyId}'` : '';
+        const companyFilter = sqlCompanyClause(ownerCompanyId);
+        const matchParts = [`${colName} = '${escapeSql(targetId)}'`];
+        if (itemCode) matchParts.push(`${colName} = '${escapeSql(itemCode)}'`);
+        if (itemName) matchParts.push(`${colName} = '${escapeSql(itemName)}'`);
         const rows = await prisma.$queryRawUnsafe(`
-          SELECT COUNT(*) as cnt FROM sites 
-          WHERE (${colName} = '${id.replace(/'/g, "''")}' 
-             OR ${colName} = '${itemCode.replace(/'/g, "''")}' 
-             OR (${itemName ? `${colName} = '${itemName.replace(/'/g, "''")}'` : '1=0'}))
+          SELECT COUNT(*) as cnt FROM sites
+          WHERE (${matchParts.join(' OR ')})
              ${companyFilter}
         `);
         sitesCount = Number(rows?.[0]?.cnt || 0);
@@ -9045,11 +9323,11 @@ export async function deleteLocationLevel(req, res, next) {
           await prisma.$executeRawUnsafe(`
             UPDATE ${tableName}
             SET active = 0, status = 'Inactive', updatedAt = CURRENT_TIMESTAMP
-            WHERE id = '${id.replace(/'/g, "''")}' OR code = '${id.replace(/'/g, "''")}'
+            WHERE id = '${escapeSql(targetId)}' ${sqlCompanyClause(ownerCompanyId)}
           `);
         } catch (_) {}
       }
-      const idx = allRecords.findIndex(it => it.id === id || it.code === id);
+      const idx = allRecords.findIndex(it => it.id === targetId && matchesCompany(it, ownerCompanyId));
       if (idx !== -1) {
         allRecords[idx].active = false;
         allRecords[idx].status = 'Inactive';
@@ -9062,16 +9340,16 @@ export async function deleteLocationLevel(req, res, next) {
 
     if (isDbConnected()) {
       try {
-        const companyWhere = targetCompanyId ? `AND (companyId = '${targetCompanyId}' OR companyId IS NULL)` : '';
+        const companyWhere = ownerCompanyId ? `AND (companyId = '${escapeSql(ownerCompanyId)}' OR companyId IS NULL)` : '';
         await prisma.$executeRawUnsafe(`
           DELETE FROM ${tableName}
-          WHERE (id = '${id.replace(/'/g, "''")}' OR code = '${id.replace(/'/g, "''")}')
+          WHERE id = '${escapeSql(targetId)}'
           ${companyWhere}
         `);
       } catch (_) {}
     }
 
-    allRecords = allRecords.filter(item => item.id !== id && item.code !== id);
+    allRecords = allRecords.filter(it => !(it.id === targetId && matchesCompany(it, ownerCompanyId)));
     writeLocationLevelsToFile(level, allRecords);
     res.json({ success: true, hardDeleted: true, message: `Location Level ${level} record deleted.` });
   } catch (err) { next(err); }
@@ -9178,15 +9456,20 @@ export async function updateAssetCondition(req, res, next) {
     const { code, name, description, active } = req.body;
     await ensureAssetConditionsTable();
 
-    let idx = inMemoryAssetConditions.findIndex(s => s.id === id || s.code === id);
+    let idx = inMemoryAssetConditions.findIndex(s =>
+      s.id === id || (s.code === id && (!targetCompanyId || s.companyId === targetCompanyId || !s.companyId))
+    );
     if (idx !== -1 && targetCompanyId && inMemoryAssetConditions[idx].companyId && inMemoryAssetConditions[idx].companyId !== targetCompanyId) {
       return res.status(403).json({ success: false, message: 'Access denied: record belongs to another company.' });
     }
 
     if (idx === -1 && isDbConnected()) {
       try {
-        const safeId = (id || '').replace(/'/g, "''");
-        const rows = await prisma.$queryRawUnsafe(`SELECT * FROM asset_conditions WHERE id = '${safeId}' OR code = '${safeId}'`);
+        const rows = await prisma.$queryRawUnsafe(`
+          SELECT TOP 1 * FROM asset_conditions
+          WHERE ${sqlLookupIdOrCode(id, targetCompanyId)}
+          ORDER BY CASE WHEN id = '${escapeSql(id)}' THEN 0 ELSE 1 END
+        `);
         if (Array.isArray(rows) && rows[0]) {
           if (targetCompanyId && rows[0].companyId && rows[0].companyId !== targetCompanyId) {
             return res.status(403).json({ success: false, message: 'Access denied: record belongs to another company.' });
@@ -9212,19 +9495,21 @@ export async function updateAssetCondition(req, res, next) {
     }
 
     const current = inMemoryAssetConditions[idx];
+    const ownerCompanyId = current.companyId || targetCompanyId || null;
+    const companyWhere = sqlCompanyClause(ownerCompanyId);
     const cleanCode = code ? code.trim().toUpperCase() : current.code;
     const cleanName = name ? name.trim() : current.name;
     const cleanDesc = description !== undefined ? description.trim() : current.description;
     const isAct = active !== undefined ? Boolean(active) : current.active;
 
-    const tenantConds = targetCompanyId ? inMemoryAssetConditions.filter(c => c.companyId === targetCompanyId) : inMemoryAssetConditions;
-    if (cleanCode !== current.code && tenantConds.some((s, i) => i !== idx && (s.code || '').toUpperCase() === cleanCode)) {
+    const tenantConds = ownerCompanyId ? inMemoryAssetConditions.filter(c => c.companyId === ownerCompanyId) : inMemoryAssetConditions;
+    if (cleanCode !== current.code && tenantConds.some(s => s.id !== current.id && (s.code || '').toUpperCase() === cleanCode)) {
       return res.status(409).json({ success: false, message: `Asset Condition code "${cleanCode}" already exists.` });
     }
 
     const updated = {
       ...current,
-      companyId: targetCompanyId || current.companyId,
+      companyId: ownerCompanyId,
       code: cleanCode,
       name: cleanName,
       description: cleanDesc,
@@ -9233,15 +9518,14 @@ export async function updateAssetCondition(req, res, next) {
 
     if (isDbConnected()) {
       try {
-        const safeId = (current.id || '').replace(/'/g, "''");
         await prisma.$executeRawUnsafe(`
           UPDATE asset_conditions
-          SET code = '${cleanCode.replace(/'/g, "''")}',
-              name = '${cleanName.replace(/'/g, "''")}',
-              description = '${cleanDesc.replace(/'/g, "''")}',
+          SET code = '${escapeSql(cleanCode)}',
+              name = '${escapeSql(cleanName)}',
+              description = '${escapeSql(cleanDesc)}',
               active = ${isAct ? 1 : 0},
               updatedAt = CURRENT_TIMESTAMP
-          WHERE id = '${safeId}' OR code = '${safeId}'
+          WHERE id = '${escapeSql(current.id)}' ${companyWhere}
         `);
       } catch (dbErr) {
         console.warn('DB update asset_conditions skipped:', dbErr.message);
@@ -9260,31 +9544,38 @@ export async function deleteAssetCondition(req, res, next) {
     const targetCompanyId = req.tenantCompanyId || req.user?.companyId || null;
     await ensureAssetConditionsTable();
 
-    const item = inMemoryAssetConditions.find(s => s.id === id || s.code === id);
+    const item = inMemoryAssetConditions.find(s =>
+      s.id === id || (s.code === id && (!targetCompanyId || s.companyId === targetCompanyId || !s.companyId))
+    );
     if (item && targetCompanyId && item.companyId && item.companyId !== targetCompanyId) {
       return res.status(403).json({ success: false, message: 'Access denied: record belongs to another company.' });
     }
 
+    let targetId = item?.id || id;
     if (isDbConnected()) {
       try {
-        const safeId = (id || '').replace(/'/g, "''");
-        if (targetCompanyId) {
-          const rows = await prisma.$queryRawUnsafe(`SELECT id, companyId FROM asset_conditions WHERE id = '${safeId}' OR code = '${safeId}'`);
-          if (Array.isArray(rows) && rows[0]?.companyId && rows[0].companyId !== targetCompanyId) {
+        const rows = await prisma.$queryRawUnsafe(`
+          SELECT TOP 1 id, companyId FROM asset_conditions
+          WHERE ${sqlLookupIdOrCode(id, targetCompanyId)}
+          ORDER BY CASE WHEN id = '${escapeSql(id)}' THEN 0 ELSE 1 END
+        `);
+        if (Array.isArray(rows) && rows[0]) {
+          if (targetCompanyId && rows[0].companyId && rows[0].companyId !== targetCompanyId) {
             return res.status(403).json({ success: false, message: 'Access denied: record belongs to another company.' });
           }
+          targetId = rows[0].id;
         }
-        const companyWhere = targetCompanyId ? `AND (companyId = '${targetCompanyId}' OR companyId IS NULL)` : '';
+        const companyWhere = targetCompanyId ? `AND (companyId = '${escapeSql(targetCompanyId)}' OR companyId IS NULL)` : '';
         await prisma.$executeRawUnsafe(`
           DELETE FROM asset_conditions
-          WHERE (id = '${safeId}' OR code = '${safeId}')
+          WHERE id = '${escapeSql(targetId)}'
           ${companyWhere}
         `);
       } catch (dbErr) {
         console.warn('DB delete asset_conditions skipped:', dbErr.message);
       }
     }
-    inMemoryAssetConditions = inMemoryAssetConditions.filter(s => s.id !== id && s.code !== id);
+    inMemoryAssetConditions = inMemoryAssetConditions.filter(s => !(s.id === targetId && matchesCompany(s, targetCompanyId)));
     writeAssetConditionsToFile(inMemoryAssetConditions);
     res.json({ success: true, message: 'Asset Condition deleted successfully.' });
   } catch (err) { next(err); }

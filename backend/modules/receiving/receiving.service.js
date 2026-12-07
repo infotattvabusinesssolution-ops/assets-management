@@ -378,13 +378,23 @@ export class ReceivingService {
     // If database is available, persist through Prisma transaction
     if (isSqlServerConnected) {
       try {
-        let company = await prisma.company.findFirst({ where: { active: true } });
+        const targetCompanyId = user?.companyId || payload?.companyId || null;
+        let company = targetCompanyId
+          ? await prisma.company.findUnique({ where: { id: targetCompanyId } })
+          : null;
+        if (!company) company = await prisma.company.findFirst({ where: { active: true } });
         if (!company) company = await prisma.company.findFirst();
 
-        let site = await prisma.site.findFirst({ where: { active: true } });
-        if (!site) site = await prisma.site.findFirst();
+        const companyWhere = company?.id ? { companyId: company.id } : {};
+        let site = receivingLocation
+          ? await prisma.site.findFirst({ where: { ...companyWhere, OR: [{ id: receivingLocation }, { name: receivingLocation }] } })
+          : null;
+        if (!site) site = await prisma.site.findFirst({ where: { ...companyWhere, active: true } });
+        if (!site) site = await prisma.site.findFirst({ where: companyWhere });
 
-        let category = await prisma.category.findFirst({ where: { active: true } });
+        let category = await prisma.category.findFirst({ where: { ...companyWhere, active: true } });
+        if (!category) category = await prisma.category.findFirst({ where: companyWhere });
+        if (!category) category = await prisma.category.findFirst({ where: { companyId: null, active: true } });
         if (!category) category = await prisma.category.findFirst();
 
         // Resolve user to a valid dbo.users record to satisfy foreign key constraints

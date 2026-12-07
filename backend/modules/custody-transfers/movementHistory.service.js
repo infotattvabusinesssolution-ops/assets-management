@@ -9,14 +9,18 @@ const payloadOf = event => { try { return JSON.parse(event.payload || '{}'); } c
 const statusOf = value => ({ COMPLETED: 'Completed', IN_TRANSIT: 'In Transit', APPROVED: 'Approved', PENDING_APPROVAL: 'Pending Approval', DRAFT: 'Draft', REJECTED: 'Rejected', CHANGES_REQUESTED: 'Changes Requested', CANCELLED: 'Cancelled' })[value] || value;
 const eventLabel = event => ({ TRANSFER_REQUEST: 'Requested', TRANSFER_APPROVAL_DECISION: payloadOf(event).decision || 'Approval decision', TRANSFER_WORKFLOW: 'Dispatched', TRANSFER_RECEIPT: 'Received' })[event.transactionType] || event.transactionType.replaceAll('_', ' ');
 
-async function loadRecords() {
+async function loadRecords(assetScope = {}) {
   if (!isDbConnected()) { const error = new Error('Database is unavailable. Movement history could not be loaded.'); error.statusCode = 503; throw error; }
+  const hasScope = assetScope && Object.keys(assetScope).length > 0;
+  const assetRelWhere = hasScope ? { where: { asset: assetScope } } : {};
   const [transfers, assignments] = await Promise.all([prisma.assetTransfer.findMany({
-    include: { asset: { include: { category: true, assetClass: true, site: true, room: true, custodian: true, department: true } },
+    ...assetRelWhere,
+    include: { asset: { include: { category: true, site: true, room: true, custodian: true, department: true } },
       fromCustodian: true, toCustodian: true, requestedBy: true, approvedBy: true, receivedBy: true },
     orderBy: { createdAt: 'desc' }
   }), prisma.custodyAssignment.findMany({
-    include: { asset: { include: { category: true, assetClass: true, site: true, room: true, custodian: true, department: true } }, custodian: true, issuedBy: true },
+    ...assetRelWhere,
+    include: { asset: { include: { category: true, site: true, room: true, custodian: true, department: true } }, custodian: true, issuedBy: true },
     orderBy: { issuedDate: 'desc' }
   })]);
   if (!transfers.length && !assignments.length) return [];
@@ -116,8 +120,8 @@ function filterRecords(records, query) {
   });
 }
 
-export async function getMovementHistory(query = {}) {
-  const records = await loadRecords();
+export async function getMovementHistory(query = {}, assetScope = {}) {
+  const records = await loadRecords(assetScope);
   const filtered = filterRecords(records, query);
   const page = Math.max(1, Number.parseInt(query.page, 10) || 1);
   const limit = Math.min(5000, Math.max(1, Number.parseInt(query.limit, 10) || 10));
@@ -131,6 +135,6 @@ export async function getMovementHistory(query = {}) {
     filters: { assetTypes: unique('assetType'), movementTypes: unique('movementType'), sites: unique('site'), departments: unique('department'), custodians: [...new Set(records.flatMap(x => [x.fromCustodian, x.toCustodian]).filter(x => x && x !== '-'))].sort(), statuses: unique('status') } };
 }
 
-export async function getMovementById(id) {
-  return (await loadRecords()).find(record => record.id === id || record.movementId === id) || null;
+export async function getMovementById(id, assetScope = {}) {
+  return (await loadRecords(assetScope)).find(record => record.id === id || record.movementId === id) || null;
 }
