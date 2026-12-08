@@ -1003,9 +1003,13 @@ export async function createAdminRole(req, res) {
     }
 
     const trimmedName = data.name.trim();
-    const targetCompanyId = data.companyId || req.tenantCompanyId || req.user?.companyId || null;
+    const userCompanyId = req.tenantCompanyId || req.user?.companyId || null;
+    const isPlatformSuperAdmin = req.user?.role?.code === 'SUPER_ADMIN' || req.user?.role?.code === 'PLATFORM_SUPER_ADMIN';
+    const targetCompanyId = (!isPlatformSuperAdmin && userCompanyId)
+      ? userCompanyId
+      : (data.companyId || userCompanyId || null);
 
-    // Check if a role with this name already exists in this scope
+    // Check if a role with this name already exists in this company (or system defaults)
     const allDbRoles = await prisma.role.findMany({
       where: {
         OR: [
@@ -1018,7 +1022,7 @@ export async function createAdminRole(req, res) {
     }).catch(() => []);
 
     const isDuplicateName = allDbRoles.some(r => r.name.trim().toLowerCase() === trimmedName.toLowerCase()) ||
-      memoryRoles.some(r => (!r.companyId || r.companyId === targetCompanyId) && r.name.trim().toLowerCase() === trimmedName.toLowerCase());
+      (!isSqlServerConnected && memoryRoles.some(r => (!r.companyId || r.companyId === targetCompanyId) && r.name.trim().toLowerCase() === trimmedName.toLowerCase()));
 
     if (isDuplicateName) {
       return res.status(400).json({ success: false, error: `A role named "${trimmedName}" already exists. Duplicate roles are not allowed.` });
@@ -1029,11 +1033,19 @@ export async function createAdminRole(req, res) {
       generatedCode = 'ROLE_' + trimmedName.toUpperCase().replace(/[^A-Z0-9]/g, '_').slice(0, 15);
     }
 
-    // Role table has @unique on code. Ensure generated code is unique across all roles
-    const allGlobalCodes = await prisma.role.findMany({ select: { code: true } }).catch(() => []);
+    // Ensure generated code is unique within this company (and global system roles)
+    const scopedCodes = await prisma.role.findMany({
+      where: {
+        OR: [
+          { companyId: null },
+          ...(targetCompanyId ? [{ companyId: targetCompanyId }] : [])
+        ]
+      },
+      select: { code: true }
+    }).catch(() => []);
     let uniqueCode = generatedCode;
     let codeSuffix = 1;
-    while (allGlobalCodes.some(r => r.code === uniqueCode) || memoryRoles.some(r => r.code === uniqueCode)) {
+    while (scopedCodes.some(r => r.code === uniqueCode) || (!isSqlServerConnected && memoryRoles.some(r => r.code === uniqueCode))) {
       uniqueCode = `${generatedCode}_${codeSuffix++}`;
     }
     generatedCode = uniqueCode;
@@ -1128,14 +1140,22 @@ export async function updateAdminRole(req, res) {
   try {
     const { id } = req.params;
     const data = req.body;
+    const tenantCompanyId = req.tenantCompanyId || req.user?.companyId || null;
+    const isPlatformSuperAdmin = req.user?.role?.code === 'SUPER_ADMIN' || req.user?.role?.code === 'PLATFORM_SUPER_ADMIN';
 
     let targetRole = await prisma.role.findFirst({
       where: {
-        OR: [{ id: id }, { code: id }]
+        OR: [
+          { id: id },
+          ...(tenantCompanyId ? [{ code: id, companyId: tenantCompanyId }, { code: id, companyId: null }] : [{ code: id }])
+        ]
       }
     }).catch(() => null);
 
     if (targetRole) {
+      if (!isPlatformSuperAdmin && tenantCompanyId && targetRole.companyId && targetRole.companyId !== tenantCompanyId) {
+        return res.status(403).json({ success: false, error: 'Access denied: role belongs to another company.' });
+      }
       if (targetRole.isSystem && data.name && data.name.trim() !== targetRole.name) {
         return res.status(400).json({ success: false, error: 'System Role names cannot be renamed.' });
       }
@@ -1143,7 +1163,9 @@ export async function updateAdminRole(req, res) {
       const updateData = {};
       if (data.name && !targetRole.isSystem) {
         const trimmedUpdateName = data.name.trim();
-        const targetCompany = data.companyId !== undefined ? data.companyId : targetRole.companyId;
+        const targetCompany = (!isPlatformSuperAdmin && tenantCompanyId)
+          ? tenantCompanyId
+          : (data.companyId !== undefined ? data.companyId : targetRole.companyId);
         const allDbRoles = await prisma.role.findMany({
           where: {
             id: { not: targetRole.id },
@@ -1161,7 +1183,7 @@ export async function updateAdminRole(req, res) {
         }
         updateData.name = trimmedUpdateName;
       }
-      if (data.companyId !== undefined && !targetRole.isSystem) updateData.companyId = data.companyId || null;
+      if (data.companyId !== undefined && !targetRole.isSystem && isPlatformSuperAdmin) updateData.companyId = data.companyId || null;
       if (data.description !== undefined) updateData.description = data.description?.trim() || '';
       if (data.status !== undefined) updateData.active = data.status === 'Active';
       if (data.active !== undefined) updateData.active = Boolean(data.active);
@@ -1219,13 +1241,22 @@ export async function updateAdminRole(req, res) {
 export async function cloneAdminRole(req, res) {
   try {
     const { id } = req.params;
+    const tenantCompanyId = req.tenantCompanyId || req.user?.companyId || null;
+    const isPlatformSuperAdmin = req.user?.role?.code === 'SUPER_ADMIN' || req.user?.role?.code === 'PLATFORM_SUPER_ADMIN';
     let source = await prisma.role.findFirst({
       where: {
-        OR: [{ id: id }, { code: id }]
+        OR: [
+          { id: id },
+          ...(tenantCompanyId ? [{ code: id, companyId: tenantCompanyId }, { code: id, companyId: null }] : [{ code: id }])
+        ]
       }
     }).catch(() => null);
 
     if (source) {
+      if (!isPlatformSuperAdmin && tenantCompanyId && source.companyId && source.companyId !== tenantCompanyId) {
+        return res.status(403).json({ success: false, error: 'Access denied: role belongs to another company.' });
+      }
+      const targetCompanyId = (!isPlatformSuperAdmin && tenantCompanyId) ? tenantCompanyId : (source.companyId || null);
       const cloneName = `${source.name} (Copy)`;
       const cloneCode = `ROLE_${source.code}_${Date.now().toString().slice(-4)}`.slice(0, 30);
 
@@ -1233,7 +1264,7 @@ export async function cloneAdminRole(req, res) {
         data: {
           name: cloneName,
           code: cloneCode,
-          companyId: source.companyId || null,
+          companyId: targetCompanyId,
           description: `Cloned from ${source.name}. ${source.description || ''}`,
           permissions: source.permissions || JSON.stringify({}),
           isSystem: false,
@@ -1295,10 +1326,15 @@ export async function cloneAdminRole(req, res) {
 export async function deleteAdminRole(req, res) {
   try {
     const { id } = req.params;
+    const tenantCompanyId = req.tenantCompanyId || req.user?.companyId || null;
+    const isPlatformSuperAdmin = req.user?.role?.code === 'SUPER_ADMIN' || req.user?.role?.code === 'PLATFORM_SUPER_ADMIN';
 
     const role = await prisma.role.findFirst({
       where: {
-        OR: [{ id: id }, { code: id }]
+        OR: [
+          { id: id },
+          ...(tenantCompanyId ? [{ code: id, companyId: tenantCompanyId }, { code: id, companyId: null }] : [{ code: id }])
+        ]
       },
       include: {
         _count: { select: { users: true } }
@@ -1306,6 +1342,9 @@ export async function deleteAdminRole(req, res) {
     }).catch(() => null);
 
     if (role) {
+      if (!isPlatformSuperAdmin && tenantCompanyId && role.companyId && role.companyId !== tenantCompanyId) {
+        return res.status(403).json({ success: false, error: 'Access denied: role belongs to another company.' });
+      }
       if (role.isSystem) {
         return res.status(400).json({ success: false, error: 'System roles cannot be deleted.' });
       }

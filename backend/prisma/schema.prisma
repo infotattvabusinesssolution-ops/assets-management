@@ -688,8 +688,8 @@ model User {
 model Role {
   id            String   @id @default(uuid())
   legacyMongoId String?
-  name          String   @unique
-  code          String   @unique
+  name          String
+  code          String
   companyId     String?
   description   String?
   permissions   String?  @db.NVarChar(Max)
@@ -701,6 +701,8 @@ model Role {
   company       Company? @relation(fields: [companyId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   users         User[]
 
+  @@unique([companyId, name])
+  @@unique([companyId, code])
   @@map("roles")
 }
 

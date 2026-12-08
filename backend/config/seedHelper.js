@@ -28,11 +28,12 @@ export async function ensureDefaultSeed() {
 
     const roles = [];
     for (const r of roleData) {
-      const createdRole = await prisma.role.upsert({
-        where: { code: r.code },
-        update: {},
-        create: r
+      let createdRole = await prisma.role.findFirst({
+        where: { code: r.code, companyId: null }
       });
+      if (!createdRole) {
+        createdRole = await prisma.role.create({ data: r });
+      }
       roles.push(createdRole);
     }
 
