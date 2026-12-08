@@ -493,41 +493,71 @@ export async function createAdminUser(req, res) {
     }
 
     let createdId = `USR-${String(Date.now()).slice(-6)}`;
+    let compRecord = null;
+    let finalCompanyId = companyId;
     try {
       if (prisma && prisma.user) {
-        let roleRecord = await prisma.role.findFirst({
-          where: { OR: [{ id: data.roleId || '' }, { name: { contains: data.role || 'Standard' } }] }
-        });
-        if (!roleRecord) {
-          roleRecord = await prisma.role.findFirst();
+        if (companyId || data.company || data.companyId) {
+          compRecord = await prisma.company.findFirst({
+            where: { OR: [{ id: companyId || '' }, { id: data.companyId || '' }, { name: data.company || '' }, { code: data.company || '' }] }
+          }).catch(() => null);
         }
+        finalCompanyId = compRecord ? compRecord.id : companyId;
+
+        const scopedRoleWhere = finalCompanyId
+          ? {
+              AND: [
+                { OR: [{ companyId: finalCompanyId }, { companyId: null }] },
+                { OR: [{ id: data.roleId || '' }, { code: data.roleId || '' }, { name: { contains: data.role || 'Standard' } }] }
+              ]
+            }
+          : { OR: [{ id: data.roleId || '' }, { name: { contains: data.role || 'Standard' } }] };
+        let roleRecord = await prisma.role.findFirst({ where: scopedRoleWhere });
+        if (!roleRecord) {
+          roleRecord = await prisma.role.findFirst({
+            where: finalCompanyId ? { OR: [{ companyId: finalCompanyId }, { companyId: null }] } : {}
+          });
+        }
+
+        const companyScope = finalCompanyId ? { companyId: finalCompanyId } : {};
 
         let siteRecord = null;
         if (data.location || data.siteId) {
           siteRecord = await prisma.site.findFirst({
-            where: { OR: [{ id: data.siteId || '' }, { name: data.location || '' }, { code: data.location || '' }] }
+            where: {
+              ...companyScope,
+              OR: [{ id: data.siteId || '' }, { name: data.location || '' }, { code: data.location || '' }]
+            }
           }).catch(() => null);
         }
 
         let deptRecord = null;
         if (data.department || data.departmentId) {
           deptRecord = await prisma.department.findFirst({
-            where: { OR: [{ id: data.departmentId || '' }, { name: data.department || '' }, { code: data.department || '' }] }
+            where: {
+              ...companyScope,
+              OR: [{ id: data.departmentId || '' }, { name: data.department || '' }, { code: data.department || '' }]
+            }
           }).catch(() => null);
         }
-
-        let compRecord = null;
-        if (companyId || data.company || data.companyId) {
-          compRecord = await prisma.company.findFirst({
-            where: { OR: [{ id: companyId || '' }, { id: data.companyId || '' }, { name: data.company || '' }, { code: data.company || '' }] }
-          }).catch(() => null);
-        }
-        const finalCompanyId = compRecord ? compRecord.id : companyId;
 
         let costCenterRecord = null;
         if (data.section || data.costCenter || data.costCenterId) {
-          costCenterRecord = await prisma.costCenter.findFirst({
-            where: { OR: [{ id: data.costCenterId || '' }, { name: data.section || data.costCenter || '' }, { code: data.section || data.costCenter || '' }] }
+          costCenterRecord = await prisma.section.findFirst({
+            where: {
+              ...companyScope,
+              OR: [{ id: data.costCenterId || '' }, { name: data.section || data.costCenter || '' }, { code: data.section || data.costCenter || '' }]
+            }
+          }).catch(() => null);
+        }
+
+        let employeeRecord = null;
+        if (data.employeeId && String(data.employeeId).trim()) {
+          employeeRecord = await prisma.employee.findFirst({
+            where: {
+              ...companyScope,
+              OR: [{ id: String(data.employeeId).trim() }, { employeeCode: String(data.employeeId).trim() }]
+            }
           }).catch(() => null);
         }
 
@@ -547,26 +577,30 @@ export async function createAdminUser(req, res) {
               departmentId: deptRecord ? deptRecord.id : null,
               companyId: finalCompanyId,
               costCenterId: costCenterRecord ? costCenterRecord.id : null,
+              employeeId: employeeRecord ? employeeRecord.id : null,
               active: data.status ? String(data.status).toLowerCase() === 'active' : true,
               forcePasswordChange: data.forcePasswordChange !== false
             }
-          }).catch(err => {
-            console.warn('Prisma create user skipped:', err.message);
-            return null;
           });
           if (dbCreated) {
             createdId = dbCreated.id;
             const expiresAt = new Date(Date.now() + 20 * 60 * 1000);
             await prisma.$executeRawUnsafe(`
-              UPDATE users 
+              UPDATE users
               SET temporary_password_expires_at = '${expiresAt.toISOString()}',
-                  must_change_password = 1 
+                  must_change_password = 1
               WHERE id = '${createdId}'
             `).catch(() => null);
           }
         }
       }
     } catch (dbErr) {
+      if (dbErr.code === 'P2002') {
+        return res.status(409).json({
+          success: false,
+          error: 'A user with this username or email already exists.'
+        });
+      }
       console.warn('Failed to insert user into DB, continuing with memory persistence:', dbErr.message);
     }
 
@@ -652,28 +686,31 @@ export async function updateAdminUser(req, res) {
           where: { OR: [{ id: req.body.roleId || '' }, { name: { contains: req.body.role || '' } }] }
         }).catch(() => null);
       }
-      let siteRecord = null;
-      if (req.body.location || req.body.siteId) {
-        siteRecord = await prisma.site.findFirst({
-          where: { OR: [{ id: req.body.siteId || '' }, { name: req.body.location || '' }, { code: req.body.location || '' }] }
-        }).catch(() => null);
-      }
-      let deptRecord = null;
-      if (req.body.department || req.body.departmentId) {
-        deptRecord = await prisma.department.findFirst({
-          where: { OR: [{ id: req.body.departmentId || '' }, { name: req.body.department || '' }, { code: req.body.department || '' }] }
-        }).catch(() => null);
-      }
       let compRecord = null;
       if (req.body.company || req.body.companyId) {
         compRecord = await prisma.company.findFirst({
           where: { OR: [{ id: req.body.companyId || '' }, { name: req.body.company || '' }, { code: req.body.company || '' }] }
         }).catch(() => null);
       }
+      const resolvedCompanyId = compRecord?.id || req.tenantCompanyId || req.user?.companyId || req.body.companyId || null;
+      const updateCompanyScope = resolvedCompanyId ? { companyId: resolvedCompanyId } : {};
+
+      let siteRecord = null;
+      if (req.body.location || req.body.siteId) {
+        siteRecord = await prisma.site.findFirst({
+          where: { ...updateCompanyScope, OR: [{ id: req.body.siteId || '' }, { name: req.body.location || '' }, { code: req.body.location || '' }] }
+        }).catch(() => null);
+      }
+      let deptRecord = null;
+      if (req.body.department || req.body.departmentId) {
+        deptRecord = await prisma.department.findFirst({
+          where: { ...updateCompanyScope, OR: [{ id: req.body.departmentId || '' }, { name: req.body.department || '' }, { code: req.body.department || '' }] }
+        }).catch(() => null);
+      }
       let costCenterRecord = null;
       if (req.body.section || req.body.costCenter || req.body.costCenterId) {
-        costCenterRecord = await prisma.costCenter.findFirst({
-          where: { OR: [{ id: req.body.costCenterId || '' }, { name: req.body.section || req.body.costCenter || '' }, { code: req.body.section || req.body.costCenter || '' }] }
+        costCenterRecord = await prisma.section.findFirst({
+          where: { ...updateCompanyScope, OR: [{ id: req.body.costCenterId || '' }, { name: req.body.section || req.body.costCenter || '' }, { code: req.body.section || req.body.costCenter || '' }] }
         }).catch(() => null);
       }
 
