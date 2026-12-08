@@ -521,6 +521,7 @@ export function UserManagement() {
     setIsAddingCompany(false);
     setEmployeeLookupCode('');
     setEmployeeLookupStatus(null);
+    setActionErrorMsg('');
     setShowAddModal(true);
   };
 
@@ -902,13 +903,21 @@ export function UserManagement() {
 
     try {
       const res = showEditModal
-        ? await api.put(`/admin/users/${selectedUser.id}`, payload).catch(() => null)
-        : await api.post('/admin/users', payload).catch(() => null);
+        ? await api.put(`/admin/users/${selectedUser.id}`, payload)
+        : await api.post('/admin/users', payload);
+      if (res && res.success === false) {
+        setActionErrorMsg(res.error || res.message || 'Failed to save user.');
+        return;
+      }
       if (res && res.user) {
         savedUser = res.user;
         createRes = res;
       }
-    } catch (err) {}
+    } catch (err) {
+      const errMsg = err?.error || err?.message || 'Failed to save user. Please check your input and try again.';
+      setActionErrorMsg(errMsg);
+      return;
+    }
 
     const targetUser = savedUser || {
       id: showEditModal ? selectedUser.id : `USR-${Date.now()}`,
@@ -1613,6 +1622,7 @@ export function UserManagement() {
                                 department: Boolean(user.employeeId && user.department),
                                 section: Boolean(user.employeeId && (user.section || user.costCenter))
                               });
+                              setActionErrorMsg('');
                               setShowEditModal(true);
                               setActiveDropdownId(null);
                             }}
