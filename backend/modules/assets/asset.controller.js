@@ -874,9 +874,10 @@ export async function createAsset(req, res, next) {
       const itemData = itemRecord?.data || req.body;
       const rawWarrantyStart = toValidDateOrNull(itemData.warrantyStartDate);
       const rawWarrantyEnd = toValidDateOrNull(itemData.warrantyEndDate);
-      const itemWarrantyEnd = itemData.warrantyYears && rawWarrantyStart
-        ? warrantyEndFor(itemData.warrantyStartDate, itemData.warrantyYears)
-        : rawWarrantyEnd;
+      const itemWarrantyEnd = rawWarrantyEnd
+        || (itemData.warrantyYears && rawWarrantyStart
+          ? warrantyEndFor(itemData.warrantyStartDate, itemData.warrantyYears)
+          : null);
       if ((rawWarrantyStart || itemData.warrantyYears || rawWarrantyEnd) &&
           (!rawWarrantyStart || !itemWarrantyEnd || Number.isNaN(itemWarrantyEnd.getTime()) ||
             itemWarrantyEnd < rawWarrantyStart)) {
