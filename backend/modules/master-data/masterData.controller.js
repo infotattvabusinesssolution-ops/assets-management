@@ -4918,10 +4918,11 @@ export async function updateDepartment(req, res, next) {
     const { id } = req.params;
     const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
 
-    if (tenantCompanyId && isDbConnected()) {
+    let existingDept = null;
+    if (isDbConnected()) {
       try {
-        const dept = await prisma.department.findUnique({ where: { id } }).catch(() => null);
-        if (dept && dept.companyId && dept.companyId !== tenantCompanyId) {
+        existingDept = await prisma.department.findUnique({ where: { id } }).catch(() => null);
+        if (tenantCompanyId && existingDept && existingDept.companyId && existingDept.companyId !== tenantCompanyId) {
           return res.status(403).json({ success: false, message: 'Access denied: department belongs to another company.' });
         }
       } catch (_) {}
@@ -4943,12 +4944,14 @@ export async function updateDepartment(req, res, next) {
     } = req.body;
     const cleanCode = code ? code.trim().toUpperCase() : undefined;
     const cleanName = name ? name.trim() : undefined;
+    const ownerCompanyId = existingDept?.companyId || tenantCompanyId || companyId || null;
 
     if (isDbConnected() && (cleanCode || cleanName)) {
       try {
         const existing = await prisma.department.findFirst({
           where: {
             id: { not: id },
+            ...(ownerCompanyId ? { companyId: ownerCompanyId } : {}),
             OR: [
               ...(cleanCode ? [{ code: cleanCode }] : []),
               ...(cleanName ? [{ name: cleanName }] : [])
@@ -4956,7 +4959,10 @@ export async function updateDepartment(req, res, next) {
           }
         });
         if (existing) {
-          return res.status(409).json({ success: false, message: `Another department with code "${cleanCode || ''}" or name "${cleanName || ''}" already exists.` });
+          if (cleanCode && existing.code === cleanCode) {
+            return res.status(409).json({ success: false, message: `Another department with code "${cleanCode}" already exists in this company.` });
+          }
+          return res.status(409).json({ success: false, message: `Another department with name "${cleanName || ''}" already exists in this company.` });
         }
       } catch (dbErr) {
         console.warn('DB check duplicate department skipped:', dbErr.message);
@@ -5469,8 +5475,9 @@ export async function createEmployee(req, res, next) {
 
     if (isDbConnected()) {
       try {
-        const orConditions = [{ employeeCode: code, ...(targetCompanyId ? { companyId: targetCompanyId } : {}) }];
-        if (mail) orConditions.push({ email: mail });
+        const companyScope = targetCompanyId ? { companyId: targetCompanyId } : {};
+        const orConditions = [{ employeeCode: code, ...companyScope }];
+        if (mail) orConditions.push({ email: mail, ...companyScope });
         const existing = await prisma.employee.findFirst({
           where: { OR: orConditions }
         });
@@ -5557,10 +5564,11 @@ export async function updateEmployee(req, res, next) {
     const { id } = req.params;
     const tenantCompanyId = req.tenantCompanyId || req.user?.companyId;
 
-    if (tenantCompanyId && isDbConnected()) {
+    let existingEmp = null;
+    if (isDbConnected()) {
       try {
-        const emp = await prisma.employee.findUnique({ where: { id } }).catch(() => null);
-        if (emp && emp.companyId && emp.companyId !== tenantCompanyId) {
+        existingEmp = await prisma.employee.findUnique({ where: { id } }).catch(() => null);
+        if (tenantCompanyId && existingEmp && existingEmp.companyId && existingEmp.companyId !== tenantCompanyId) {
           return res.status(403).json({ success: false, message: 'Access denied: custodian belongs to another company.' });
         }
       } catch (_) {}
@@ -5572,10 +5580,11 @@ export async function updateEmployee(req, res, next) {
 
     if (isDbConnected() && (cleanCode || cleanEmail)) {
       try {
-        const empCompanyScope = tenantCompanyId || companyId || undefined;
+        const empCompanyScope = existingEmp?.companyId || tenantCompanyId || companyId || undefined;
+        const companyFilter = empCompanyScope ? { companyId: empCompanyScope } : {};
         const orConditions = [];
-        if (cleanCode) orConditions.push({ employeeCode: cleanCode, ...(empCompanyScope ? { companyId: empCompanyScope } : {}) });
-        if (cleanEmail) orConditions.push({ email: cleanEmail });
+        if (cleanCode) orConditions.push({ employeeCode: cleanCode, ...companyFilter });
+        if (cleanEmail) orConditions.push({ email: cleanEmail, ...companyFilter });
         const existing = await prisma.employee.findFirst({
           where: {
             id: { not: id },
@@ -5585,7 +5594,7 @@ export async function updateEmployee(req, res, next) {
         if (existing) {
           return res.status(409).json({
             success: false,
-            message: `Another custodian with code "${cleanCode || ''}"${cleanEmail ? ` or email "${cleanEmail}"` : ''} already exists.`
+            message: `Another custodian with code "${cleanCode || ''}"${cleanEmail ? ` or email "${cleanEmail}"` : ''} already exists in this company.`
           });
         }
       } catch (dbErr) {
@@ -5594,7 +5603,6 @@ export async function updateEmployee(req, res, next) {
     }
 
     const updateData = {};
-    if (cleanCode) updateData.code = cleanCode;
     if (cleanCode) updateData.employeeCode = cleanCode;
     if (fullName) updateData.fullName = fullName.trim();
     if (cleanEmail) updateData.email = cleanEmail;
@@ -7831,17 +7839,22 @@ export async function createUom(req, res, next) {
     if (!name || !name.trim()) return res.status(400).json({ success: false, message: 'UOM Name is required.' });
     const cleanName = name.trim();
     const tenantUoms = targetCompanyId ? inMemoryUoms.filter(u => u.companyId === targetCompanyId) : inMemoryUoms;
-    const cleanCode = (code && code.trim())
-      ? code.trim().toUpperCase()
-      : await generateAutoCode('uom', cleanName, tenantUoms, 'units_of_measure', targetCompanyId);
+    const { code: cleanCode, isAuto } = await getGuaranteedUniqueCode({
+      entityKey: 'uom',
+      providedCode: code,
+      name: cleanName,
+      existingList: tenantUoms,
+      dbTable: 'units_of_measure',
+      companyId: targetCompanyId
+    });
     const cleanSymbol = (symbol || '').trim();
     const cleanCategory = (category || 'Discrete Count').trim();
     const cleanDesc = (description || '').trim();
     const isAct = active !== false;
 
     // Strict duplicate check scoped to tenant
-    const exists = tenantUoms.some(u => 
-      (u.code && u.code.toUpperCase() === cleanCode) || 
+    const exists = tenantUoms.some(u =>
+      (!isAuto && u.code && u.code.toUpperCase() === cleanCode) ||
       (u.name && u.name.toLowerCase() === cleanName.toLowerCase())
     );
     if (exists) {
