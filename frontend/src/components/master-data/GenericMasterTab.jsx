@@ -572,14 +572,14 @@ export function GenericMasterTab({
       } else {
         const newItem = {
           id: Date.now().toString(),
-          code: formState.code ? formState.code.toUpperCase() : `${formState.name.substring(0, 3).toUpperCase()}-01`,
           ...formState,
+          code: cleanCode || (activeTab === 'status-codes' ? `${cleanName.substring(0, 3).toUpperCase()}-01` : ''),
           totalAssets: 0
         };
 
         if (activeTab === 'uom') {
           const res = await api.post('/master-data/uoms', {
-            code: newItem.code,
+            code: cleanCode,
             name: newItem.name,
             symbol: newItem.symbol || '',
             category: newItem.category || 'Discrete Count',
@@ -587,6 +587,7 @@ export function GenericMasterTab({
             active: newItem.status === 'Active'
           });
           if (res?.uom?.id) newItem.id = res.uom.id;
+          if (res?.uom?.code) newItem.code = res.uom.code;
           try {
             const custom = JSON.parse(localStorage.getItem(getScopedKey('fams_custom_uoms')) || '[]');
             localStorage.setItem(getScopedKey('fams_custom_uoms'), JSON.stringify([newItem, ...custom]));
@@ -594,7 +595,7 @@ export function GenericMasterTab({
         }
         if (activeTab === 'asset-types') {
           const res = await api.post('/master-data/asset-types', {
-            code: newItem.code,
+            code: cleanCode,
             name: newItem.name,
             description: newItem.description,
             category: newItem.category || 'Discrete Count',
@@ -602,6 +603,7 @@ export function GenericMasterTab({
             active: newItem.status === 'Active'
           });
           if (res?.assetType?.id) newItem.id = res.assetType.id;
+          if (res?.assetType?.code) newItem.code = res.assetType.code;
           try {
             const custom = JSON.parse(localStorage.getItem(getScopedKey('fams_custom_asset_types')) || '[]');
             localStorage.setItem(getScopedKey('fams_custom_asset_types'), JSON.stringify([newItem, ...custom]));
