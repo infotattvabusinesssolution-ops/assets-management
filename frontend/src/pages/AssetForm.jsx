@@ -1283,6 +1283,44 @@ export function AssetForm() {
     date.setUTCDate(date.getUTCDate() - 1);
     return date.toISOString().slice(0, 10);
   };
+  const formatWarrantyDuration = (startStr, endStr, fallbackYears = '') => {
+    if (startStr && endStr) {
+      const start = new Date(`${startStr}T00:00:00Z`);
+      const end = new Date(`${endStr}T00:00:00Z`);
+      if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || end < start) return '';
+      if (end.getTime() === start.getTime()) return '1 Day';
+
+      const calcDiff = (a, b) => {
+        let years = b.getUTCFullYear() - a.getUTCFullYear();
+        let months = b.getUTCMonth() - a.getUTCMonth();
+        let days = b.getUTCDate() - a.getUTCDate();
+        if (days < 0) {
+          months -= 1;
+          days += new Date(Date.UTC(b.getUTCFullYear(), b.getUTCMonth(), 0)).getUTCDate();
+        }
+        if (months < 0) {
+          years -= 1;
+          months += 12;
+        }
+        return { years, months, days };
+      };
+
+      const endPlusOne = new Date(end.getTime() + 24 * 60 * 60 * 1000);
+      const inclusiveDiff = calcDiff(start, endPlusOne);
+      const { years, months, days } = inclusiveDiff.days === 0 ? inclusiveDiff : calcDiff(start, end);
+
+      const parts = [];
+      if (years > 0) parts.push(`${years} ${years === 1 ? 'Year' : 'Years'}`);
+      if (months > 0) parts.push(`${months} ${months === 1 ? 'Month' : 'Months'}`);
+      if (days > 0) parts.push(`${days} ${days === 1 ? 'Day' : 'Days'}`);
+      return parts.join(' ');
+    }
+    if (fallbackYears) {
+      const num = Number(fallbackYears);
+      return `${fallbackYears} ${num === 1 ? 'Year' : 'Years'}`;
+    }
+    return '';
+  };
   const updateWarranty = (changes, perItem = false) => {
     const previous = perItem ? { ...formData, ...assetItems[selectedItemIndex] } : formData;
     const next = { ...previous, ...changes };
@@ -1290,10 +1328,9 @@ export function AssetForm() {
       if (next.warrantyStartDate && next.warrantyEndDate) {
         const start = new Date(`${next.warrantyStartDate}T00:00:00Z`);
         const end = new Date(`${next.warrantyEndDate}T00:00:00Z`);
-        if (!Number.isNaN(start.getTime()) && !Number.isNaN(end.getTime()) && end > start) {
-          const diffDays = Math.round((end - start) / (24 * 60 * 60 * 1000));
-          const diffYears = Math.round(diffDays / 365.25);
-          next.warrantyYears = String(Math.max(1, Math.min(50, diffYears || 1)));
+        if (!Number.isNaN(start.getTime()) && !Number.isNaN(end.getTime()) && end >= start) {
+          const exactYears = Number(((end - start) / (365.25 * 24 * 60 * 60 * 1000)).toFixed(2));
+          next.warrantyYears = String(exactYears > 0 ? exactYears : 0);
         } else {
           next.warrantyYears = '';
         }
@@ -3041,11 +3078,11 @@ export function AssetForm() {
         </div>
 
         <div>
-          <label className="font-bold text-slate-700 block mb-1">Warranty (years)</label>
+          <label className="font-bold text-slate-700 block mb-1">Warranty Duration</label>
           <input
             type="text"
             readOnly
-            value={formData.warrantyYears ? `${formData.warrantyYears} ${Number(formData.warrantyYears) === 1 ? 'Year' : 'Years'}` : ''}
+            value={formatWarrantyDuration(formData.warrantyStartDate, formData.warrantyEndDate, formData.warrantyYears)}
             placeholder="Calculated from End Date"
             className="w-full bg-slate-100 border border-slate-200 rounded-xl p-2 text-slate-700 font-semibold outline-none cursor-not-allowed"
           />
@@ -3071,7 +3108,7 @@ export function AssetForm() {
         {input('Purchase order / invoice', 'poInvoiceNo')}{input('Supplier', 'supplier')}
         <label className="space-y-1 text-xs font-bold text-slate-700">Warranty start date<input type="date" value={value('warrantyStartDate')} onChange={event => updateWarranty({ warrantyStartDate: event.target.value }, true)} className="w-full rounded-xl border border-slate-200 bg-slate-50 p-2" /></label>
         <label className="space-y-1 text-xs font-bold text-slate-700">Warranty end date<input type="date" value={item.warrantyEndDate ?? formData.warrantyEndDate} onChange={event => updateWarranty({ warrantyEndDate: event.target.value }, true)} className="w-full rounded-xl border border-slate-200 bg-slate-50 p-2" /></label>
-        <label className="space-y-1 text-xs font-bold text-slate-700">Warranty in years<input type="text" readOnly value={value('warrantyYears') ? `${value('warrantyYears')} Year${Number(value('warrantyYears')) > 1 ? 's' : ''}` : ''} placeholder="Calculated from End Date" className="w-full rounded-xl border border-slate-200 bg-slate-100 p-2 text-slate-700 cursor-not-allowed" /></label>
+        <label className="space-y-1 text-xs font-bold text-slate-700">Warranty duration<input type="text" readOnly value={formatWarrantyDuration(value('warrantyStartDate'), item.warrantyEndDate ?? formData.warrantyEndDate, value('warrantyYears'))} placeholder="Calculated from End Date" className="w-full rounded-xl border border-slate-200 bg-slate-100 p-2 text-slate-700 cursor-not-allowed" /></label>
         {input('Warranty provider', 'provider')}{input('Warranty type', 'warrantyType')}
         {input('Coverage', 'coverage')}{input('Contract reference', 'contractReference')}
         <label className="space-y-1 text-xs font-bold text-slate-700">Condition<select value={value('condition')} onChange={event => updateAssetItem({ condition: event.target.value })} className="w-full rounded-xl border border-slate-200 bg-slate-50 p-2">{(assetConditions.length > 0 ? assetConditions : [{ code: 'NEW', name: 'New' }, { code: 'GOOD', name: 'Good' }, { code: 'FAIR', name: 'Fair' }, { code: 'DAMAGED', name: 'Damaged' }, { code: 'REFURBISHED', name: 'Refurbished' }]).map(c => <option key={c.id || c.code} value={c.name || c.code}>{c.name || c.code}</option>)}</select></label>
@@ -3978,7 +4015,7 @@ export function AssetForm() {
         ['Supplier', formData.supplier],
         ['Warranty start', formData.warrantyStartDate],
         ['Warranty end', formData.warrantyEndDate],
-        ['Warranty (years)', formData.warrantyYears],
+        ['Warranty duration', formatWarrantyDuration(formData.warrantyStartDate, formData.warrantyEndDate, formData.warrantyYears)],
         ['Condition', formData.condition],
         ['Description / remarks', formData.description],
         ...(formData.provider ? [['Warranty provider', formData.provider]] : []),
@@ -5123,8 +5160,8 @@ export function AssetForm() {
                     />
                   </div>
                   <div>
-                    <label className="font-bold text-slate-700 block mb-1">Warranty (years)</label>
-                    <input type="text" readOnly value={formData.warrantyYears ? `${formData.warrantyYears} ${Number(formData.warrantyYears) === 1 ? 'Year' : 'Years'}` : ''} placeholder="Calculated from End Date" className="w-full bg-slate-100 border border-slate-200 rounded-xl p-2 text-slate-700 font-semibold text-[11px] cursor-not-allowed" />
+                    <label className="font-bold text-slate-700 block mb-1">Warranty Duration</label>
+                    <input type="text" readOnly value={formatWarrantyDuration(formData.warrantyStartDate, formData.warrantyEndDate, formData.warrantyYears)} placeholder="Calculated from End Date" className="w-full bg-slate-100 border border-slate-200 rounded-xl p-2 text-slate-700 font-semibold text-[11px] cursor-not-allowed" />
                   </div>
                 </div>
 
