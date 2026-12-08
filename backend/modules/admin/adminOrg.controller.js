@@ -448,6 +448,37 @@ export async function getAdminUsers(req, res) {
   }
 }
 
+async function formatDuplicateUserError(username, email, excludeId = null) {
+  try {
+    const ors = [];
+    if (username && String(username).trim()) ors.push({ username: String(username).trim() });
+    if (email && String(email).trim()) ors.push({ email: String(email).trim() });
+    if (ors.length > 0 && prisma?.user) {
+      const existing = await prisma.user.findFirst({
+        where: {
+          ...(excludeId ? { id: { not: excludeId } } : {}),
+          OR: ors
+        },
+        select: { username: true, email: true }
+      });
+      if (existing) {
+        const sameUsername = username && existing.username && existing.username.toLowerCase() === String(username).trim().toLowerCase();
+        const sameEmail = email && existing.email && existing.email.toLowerCase() === String(email).trim().toLowerCase();
+        if (sameUsername && sameEmail) {
+          return `Username "${username}" and email "${email}" already exist.`;
+        }
+        if (sameEmail) {
+          return `A user with email "${email}" already exists.`;
+        }
+        if (sameUsername) {
+          return `A user with username "${username}" already exists.`;
+        }
+      }
+    }
+  } catch (_) {}
+  return 'A user with this username or email already exists.';
+}
+
 export async function createAdminUser(req, res) {
   try {
     // Enterprise User Licensing Gate
@@ -596,9 +627,10 @@ export async function createAdminUser(req, res) {
       }
     } catch (dbErr) {
       if (dbErr.code === 'P2002') {
+        const duplicateMsg = await formatDuplicateUserError(data.username, data.email);
         return res.status(409).json({
           success: false,
-          error: 'A user with this username or email already exists.'
+          error: duplicateMsg
         });
       }
       console.warn('Failed to insert user into DB, continuing with memory persistence:', dbErr.message);
@@ -745,8 +777,16 @@ export async function updateAdminUser(req, res) {
       await prisma.user.update({
         where: { id },
         data: updateData
-      }).catch(() => null);
-    } catch (e) {}
+      });
+    } catch (e) {
+      if (e?.code === 'P2002') {
+        const duplicateMsg = await formatDuplicateUserError(req.body.username, req.body.email, id);
+        return res.status(409).json({
+          success: false,
+          error: duplicateMsg
+        });
+      }
+    }
 
     res.json({ success: true, user: memoryUsers[0], message: 'User updated successfully' });
   } catch (err) {
