@@ -390,14 +390,20 @@ export function UserManagement() {
       const matchedType = getStr(match.custodianType, 'Internal');
 
       // Ensure custodian's company, department, and section exist in dropdown choices if present
-      if (matchedComp && !companiesList.some(c => c.name === matchedComp)) {
-        setCompaniesList(prev => [...prev, { id: `CMP-${Date.now()}`, name: matchedComp }]);
+      const existingComp = matchedComp ? companiesList.find(c => c.name === matchedComp) : null;
+      const resolvedMatchedCompId = existingComp?.id || (matchedComp ? `CMP-${Date.now()}` : '');
+      if (matchedComp && !existingComp) {
+        setCompaniesList(prev => [...prev, { id: resolvedMatchedCompId, name: matchedComp }]);
       }
-      if (matchedDept && !departmentsList.some(d => d.name === matchedDept)) {
-        setDepartmentsList(prev => [...prev, { id: `DEP-${Date.now()}`, name: matchedDept }]);
+      const existingDept = matchedDept
+        ? departmentsList.find(d => d.name === matchedDept && (!resolvedMatchedCompId || !d.companyId || d.companyId === resolvedMatchedCompId))
+        : null;
+      const resolvedMatchedDeptId = existingDept?.id || (matchedDept ? `DEP-${Date.now()}` : '');
+      if (matchedDept && !existingDept) {
+        setDepartmentsList(prev => [...prev, { id: resolvedMatchedDeptId, name: matchedDept, companyId: resolvedMatchedCompId || undefined, company: matchedComp || undefined }]);
       }
-      if (matchedSec && !sectionsList.some(s => s.name === matchedSec || s.code === matchedSec)) {
-        setSectionsList(prev => [...prev, { id: `SEC-${Date.now()}`, name: matchedSec, code: matchedSec }]);
+      if (matchedSec && !sectionsList.some(s => (s.name === matchedSec || s.code === matchedSec) && (!resolvedMatchedDeptId || !s.departmentId || s.departmentId === resolvedMatchedDeptId))) {
+        setSectionsList(prev => [...prev, { id: `SEC-${Date.now()}`, name: matchedSec, code: matchedSec, companyId: resolvedMatchedCompId || undefined, departmentId: resolvedMatchedDeptId || undefined, department: matchedDept || undefined }]);
       }
 
       setUserFormData((prev) => ({
@@ -406,6 +412,8 @@ export function UserManagement() {
         name: matchedName || prev.name,
         email: matchedEmail || prev.email,
         phone: matchedPhone || prev.phone,
+        companyId: resolvedMatchedCompId || (showEditModal ? prev.companyId : ''),
+        departmentId: resolvedMatchedDeptId || (showEditModal ? prev.departmentId : ''),
         department: matchedDept || (showEditModal ? prev.department : ''),
         section: matchedSec || (showEditModal ? (prev.section || prev.costCenter) : ''),
         costCenter: matchedSec || (showEditModal ? (prev.costCenter || prev.section) : ''),
@@ -473,18 +481,48 @@ export function UserManagement() {
     setUserFormData((prev) => ({ ...prev, password: pass }));
   };
 
+  const getDepartmentsForCompany = (companyIdVal, companyNameVal) => {
+    const resolvedComp = companiesList.find(c => (companyIdVal && c.id === companyIdVal) || (companyNameVal && c.name === companyNameVal));
+    const targetCompId = resolvedComp?.id || companyIdVal || '';
+    const targetCompName = resolvedComp?.name || companyNameVal || '';
+    if (!targetCompId && !targetCompName) return departmentsList;
+    return departmentsList.filter(d => {
+      if (targetCompId && d.companyId) return d.companyId === targetCompId;
+      const dCompName = typeof d.company === 'string' ? d.company : (d.company?.name || d.companyName || '');
+      if (targetCompName && dCompName) return dCompName === targetCompName;
+      return false;
+    });
+  };
+
+  const getSectionsForDepartment = (companyIdVal, companyNameVal, deptIdVal, deptNameVal) => {
+    if (!deptIdVal && !deptNameVal) return [];
+    const scopedDepts = getDepartmentsForCompany(companyIdVal, companyNameVal);
+    const resolvedDept = scopedDepts.find(d => (deptIdVal && d.id === deptIdVal) || (deptNameVal && d.name === deptNameVal))
+      || departmentsList.find(d => (deptIdVal && d.id === deptIdVal) || (deptNameVal && d.name === deptNameVal));
+    const targetDeptId = resolvedDept?.id || deptIdVal || '';
+    const targetDeptName = resolvedDept?.name || deptNameVal || '';
+    const targetCompId = resolvedDept?.companyId || companyIdVal || '';
+
+    return sectionsList.filter(s => {
+      if (targetCompId && s.companyId && s.companyId !== targetCompId) return false;
+      const sDeptId = s.departmentId || s.department?.id || '';
+      if (targetDeptId && sDeptId) return sDeptId === targetDeptId;
+      const sDeptName = typeof s.department === 'string' ? s.department : (s.department?.name || s.departmentName || '');
+      if (targetDeptName && sDeptName) return sDeptName === targetDeptName;
+      return false;
+    });
+  };
+
   const openAddUserModal = () => {
     fetchPasswordPolicyForUser('');
     const activeComp = companiesList.find(c => c.id === user?.companyId || c.name === user?.company?.name) || (companiesList.length === 1 ? companiesList[0] : null);
     const defaultCompany = activeComp?.name || user?.company?.name || '';
     const defaultCompanyId = activeComp?.id || user?.companyId || '';
-    const filteredDepts = defaultCompany
-      ? departmentsList.filter(d => !d.companyId || d.company === defaultCompany || d.companyName === defaultCompany)
-      : departmentsList;
-    const defaultDept = filteredDepts.length === 1 ? filteredDepts[0].name : '';
-    const filteredSecs = defaultDept
-      ? sectionsList.filter(s => !s.departmentId || s.department === defaultDept || s.departmentName === defaultDept)
-      : sectionsList;
+    const filteredDepts = getDepartmentsForCompany(defaultCompanyId, defaultCompany);
+    const defaultDeptObj = filteredDepts.length === 1 ? filteredDepts[0] : null;
+    const defaultDept = defaultDeptObj?.name || '';
+    const defaultDeptId = defaultDeptObj?.id || '';
+    const filteredSecs = getSectionsForDepartment(defaultCompanyId, defaultCompany, defaultDeptId, defaultDept);
     const defaultSec = filteredSecs.length === 1 ? (filteredSecs[0].name || filteredSecs[0].code) : '';
     const defaultRole = rolesList.length === 1 ? rolesList[0].name : (rolesList.find(r => r.name === 'Standard User')?.name || rolesList[0]?.name || 'Standard User');
 
@@ -496,6 +534,7 @@ export function UserManagement() {
       employeeId: '',
       role: defaultRole,
       department: defaultDept,
+      departmentId: defaultDeptId,
       section: defaultSec,
       costCenter: defaultSec,
       location: '',
@@ -539,19 +578,14 @@ export function UserManagement() {
           changed = true;
         }
 
-        const compName = updated.company;
-        const availableDepts = compName
-          ? departmentsList.filter(d => !d.companyId || d.company === compName || d.companyName === compName)
-          : departmentsList;
+        const availableDepts = getDepartmentsForCompany(updated.companyId, updated.company);
         if (!updated.department && availableDepts.length === 1) {
           updated.department = availableDepts[0].name;
+          updated.departmentId = availableDepts[0].id || '';
           changed = true;
         }
 
-        const deptName = updated.department;
-        const availableSecs = deptName
-          ? sectionsList.filter(s => !s.departmentId || s.department === deptName || s.departmentName === deptName)
-          : sectionsList;
+        const availableSecs = getSectionsForDepartment(updated.companyId, updated.company, updated.departmentId, updated.department);
         if (!updated.section && !updated.costCenter && availableSecs.length === 1) {
           const val = availableSecs[0].name || availableSecs[0].code;
           updated.section = val;
@@ -2206,10 +2240,13 @@ export function UserManagement() {
                     onChange={(e) => {
                       const selectedName = e.target.value;
                       const matched = companiesList.find(c => c.name === selectedName || c.id === selectedName);
+                      const nextCompanyId = matched ? matched.id : '';
+                      const isDifferentCompany = selectedName !== userFormData.company || nextCompanyId !== userFormData.companyId;
                       setUserFormData({
                         ...userFormData,
                         company: selectedName,
-                        companyId: matched ? matched.id : ''
+                        companyId: nextCompanyId,
+                        ...(isDifferentCompany ? { department: '', departmentId: '', section: '', costCenter: '' } : {})
                       });
                     }}
                     className={`w-full px-3 py-2 border rounded-lg text-xs transition-colors ${
@@ -2226,85 +2263,124 @@ export function UserManagement() {
                 </div>
 
                 {/* Department */}
-                <div>
-                  <div className="flex items-center justify-between mb-1">
-                    <label className="font-medium text-slate-700">Department</label>
-                    {isCustodianLinked && custodianLinkedFields.department && (
-                      <span className="text-[10px] text-purple-700 bg-purple-50 border border-purple-200/60 px-1.5 py-0.5 rounded flex items-center gap-1 font-medium">
-                        <Lock className="w-2.5 h-2.5" /> Synced from Custodian
-                      </span>
-                    )}
-                  </div>
-                  <select
-                    disabled={isCustodianLinked && custodianLinkedFields.department}
-                    value={userFormData.department}
-                    onChange={(e) => setUserFormData({ ...userFormData, department: e.target.value })}
-                    className={`w-full px-3 py-2 border rounded-lg text-xs transition-colors ${
-                      isCustodianLinked && custodianLinkedFields.department
-                        ? 'bg-slate-100/90 text-slate-600 border-slate-200 cursor-not-allowed'
-                        : 'bg-white border-slate-200 focus:ring-2 focus:ring-[#6C2BD9]/20 focus:border-[#6C2BD9]'
-                    }`}
-                  >
-                    <option value="">-- Select Department --</option>
-                    {departmentsList.map(d => (
-                      <option key={d.id || d.name} value={d.name}>{d.name} {d.code ? `(${d.code})` : ''}</option>
-                    ))}
-                  </select>
-                </div>
+                {(() => {
+                  const modalDepartments = getDepartmentsForCompany(userFormData.companyId, userFormData.company);
+                  const modalSections = getSectionsForDepartment(
+                    userFormData.companyId,
+                    userFormData.company,
+                    userFormData.departmentId,
+                    userFormData.department
+                  );
+                  const hasDepartmentSelected = Boolean(userFormData.department || userFormData.departmentId);
+                  const currentSectionVal = userFormData.section || userFormData.costCenter || '';
+                  const isSectionInList = currentSectionVal && modalSections.some(s => (s.name || s.code) === currentSectionVal);
 
-                {/* Section from Master Data */}
-                <div className="col-span-2">
-                  <div className="flex items-center justify-between mb-1">
-                    <label className="font-medium text-slate-700">Section</label>
-                    {isCustodianLinked && custodianLinkedFields.section && (
-                      <span className="text-[10px] text-purple-700 bg-purple-50 border border-purple-200/60 px-1.5 py-0.5 rounded flex items-center gap-1 font-medium">
-                        <Lock className="w-2.5 h-2.5" /> Synced from Custodian
-                      </span>
-                    )}
-                  </div>
-                  <select
-                    disabled={isCustodianLinked && custodianLinkedFields.section}
-                    value={userFormData.section || userFormData.costCenter || ''}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setUserFormData({ ...userFormData, section: val, costCenter: val });
-                    }}
-                    className={`w-full px-3 py-2 border rounded-lg text-xs transition-colors ${
-                      isCustodianLinked && custodianLinkedFields.section
-                        ? 'bg-slate-100/90 text-slate-600 border-slate-200 cursor-not-allowed'
-                        : 'bg-white border-slate-200 focus:outline-none focus:border-[#6C2BD9] cursor-pointer'
-                    }`}
-                  >
-                    <option value="">Select Section...</option>
-                    {sectionsList.map(s => {
-                      const val = s.name || s.code;
-                      const isInactive = s.active === false || String(s.status || '').toLowerCase() === 'inactive' || String(s.status || '').toLowerCase() === 'deactivated';
-                      const label = s.name ? `${s.name}${s.code ? ` (${s.code})` : ''}` : s.code;
-                      return (
-                        <option
-                          key={s.id || s.code || s.name}
-                          value={val}
-                          disabled={isInactive}
-                          className={isInactive ? "text-slate-400 bg-slate-100 italic" : "text-slate-800 font-medium"}
-                          style={isInactive ? { color: '#94a3b8' } : undefined}
+                  return (
+                    <>
+                      <div>
+                        <div className="flex items-center justify-between mb-1">
+                          <label className="font-medium text-slate-700">Department</label>
+                          {isCustodianLinked && custodianLinkedFields.department && (
+                            <span className="text-[10px] text-purple-700 bg-purple-50 border border-purple-200/60 px-1.5 py-0.5 rounded flex items-center gap-1 font-medium">
+                              <Lock className="w-2.5 h-2.5" /> Synced from Custodian
+                            </span>
+                          )}
+                        </div>
+                        <select
+                          disabled={isCustodianLinked && custodianLinkedFields.department}
+                          value={userFormData.department}
+                          onChange={(e) => {
+                            const selectedDeptName = e.target.value;
+                            const matchedDept = modalDepartments.find(d => d.name === selectedDeptName);
+                            const nextDeptId = matchedDept ? matchedDept.id : '';
+                            const isDifferentDept = selectedDeptName !== userFormData.department || nextDeptId !== userFormData.departmentId;
+                            setUserFormData({
+                              ...userFormData,
+                              department: selectedDeptName,
+                              departmentId: nextDeptId,
+                              ...(isDifferentDept ? { section: '', costCenter: '' } : {})
+                            });
+                          }}
+                          className={`w-full px-3 py-2 border rounded-lg text-xs transition-colors ${
+                            isCustodianLinked && custodianLinkedFields.department
+                              ? 'bg-slate-100/90 text-slate-600 border-slate-200 cursor-not-allowed'
+                              : 'bg-white border-slate-200 focus:ring-2 focus:ring-[#6C2BD9]/20 focus:border-[#6C2BD9]'
+                          }`}
                         >
-                          {label}{isInactive ? ' (Deactivated)' : ''}
-                        </option>
-                      );
-                    })}
-                    {showEditModal && (userFormData.section || userFormData.costCenter) && !sectionsList.some(s => (s.name || s.code) === (userFormData.section || userFormData.costCenter)) && (
-                      <option
-                        value={userFormData.section || userFormData.costCenter}
-                        disabled
-                        className="text-slate-400 bg-slate-100 italic"
-                        style={{ color: '#94a3b8' }}
-                      >
-                        {userFormData.section || userFormData.costCenter} (Deactivated)
-                      </option>
-                    )}
-                  </select>
-                  <p className="text-[10px] text-slate-400 mt-1">Configured in Master Data &gt; Sections.</p>
-                </div>
+                          <option value="">-- Select Department --</option>
+                          {modalDepartments.map(d => (
+                            <option key={d.id || d.name} value={d.name}>{d.name} {d.code ? `(${d.code})` : ''}</option>
+                          ))}
+                          {showEditModal && userFormData.department && !modalDepartments.some(d => d.name === userFormData.department) && (
+                            <option value={userFormData.department} disabled className="text-slate-400 bg-slate-100 italic">
+                              {userFormData.department} (Deactivated)
+                            </option>
+                          )}
+                        </select>
+                      </div>
+
+                      {/* Section from Master Data */}
+                      <div className="col-span-2">
+                        <div className="flex items-center justify-between mb-1">
+                          <label className="font-medium text-slate-700">Section</label>
+                          {isCustodianLinked && custodianLinkedFields.section && (
+                            <span className="text-[10px] text-purple-700 bg-purple-50 border border-purple-200/60 px-1.5 py-0.5 rounded flex items-center gap-1 font-medium">
+                              <Lock className="w-2.5 h-2.5" /> Synced from Custodian
+                            </span>
+                          )}
+                        </div>
+                        <select
+                          disabled={(isCustodianLinked && custodianLinkedFields.section) || !hasDepartmentSelected}
+                          value={currentSectionVal}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setUserFormData({ ...userFormData, section: val, costCenter: val });
+                          }}
+                          className={`w-full px-3 py-2 border rounded-lg text-xs transition-colors ${
+                            (isCustodianLinked && custodianLinkedFields.section) || !hasDepartmentSelected
+                              ? 'bg-slate-100/90 text-slate-600 border-slate-200 cursor-not-allowed'
+                              : 'bg-white border-slate-200 focus:outline-none focus:border-[#6C2BD9] cursor-pointer'
+                          }`}
+                        >
+                          <option value="">
+                            {!hasDepartmentSelected
+                              ? 'Select a department first...'
+                              : modalSections.length === 0
+                                ? 'No sections configured for this department'
+                                : 'Select Section...'}
+                          </option>
+                          {modalSections.map(s => {
+                            const val = s.name || s.code;
+                            const isInactive = s.active === false || String(s.status || '').toLowerCase() === 'inactive' || String(s.status || '').toLowerCase() === 'deactivated';
+                            const label = s.name ? `${s.name}${s.code ? ` (${s.code})` : ''}` : s.code;
+                            return (
+                              <option
+                                key={s.id || s.code || s.name}
+                                value={val}
+                                disabled={isInactive}
+                                className={isInactive ? "text-slate-400 bg-slate-100 italic" : "text-slate-800 font-medium"}
+                                style={isInactive ? { color: '#94a3b8' } : undefined}
+                              >
+                                {label}{isInactive ? ' (Deactivated)' : ''}
+                              </option>
+                            );
+                          })}
+                          {showEditModal && currentSectionVal && !isSectionInList && (
+                            <option
+                              value={currentSectionVal}
+                              disabled
+                              className="text-slate-400 bg-slate-100 italic"
+                              style={{ color: '#94a3b8' }}
+                            >
+                              {currentSectionVal} (Deactivated)
+                            </option>
+                          )}
+                        </select>
+                        <p className="text-[10px] text-slate-400 mt-1">Configured in Master Data &gt; Sections.</p>
+                      </div>
+                    </>
+                  );
+                })()}
               </div>
 
               <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 space-y-2">
